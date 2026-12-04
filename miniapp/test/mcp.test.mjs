@@ -2,13 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, rm, realpath, cp, readFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, realpath, cp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const PAYLOAD_ENTRIES = [
+  'opl-package.json',
+  'mcp.json',
+  'plugin.json',
+  'model-profile.json',
+  'skills',
+  'scripts',
+  'custom_nodes',
+  'workflows',
+  'miniapp/dist',
+];
 
 test('installed payload exposes standard UI and the same local owner to a no-UI client', async () => {
   const marketplace = JSON.parse(await readFile(resolve(repoRoot, '.agents/plugins/marketplace.json'), 'utf8'));
@@ -17,23 +27,17 @@ test('installed payload exposes standard UI and the same local owner to a no-UI 
   const entryArg = mcp.mcpServers['opl-image'].args[0];
   assert.equal(entryArg, '${PLUGIN_ROOT}/miniapp/dist/server.mjs');
   const manifest = JSON.parse(await readFile(resolve(repoRoot, 'opl-package.json'), 'utf8'));
-  const digest = createHash('sha256');
-  for (const path of manifest.content_lock.paths) {
-    const name = Buffer.from(path), bytes = await readFile(resolve(repoRoot, path));
-    for (const value of [name, bytes]) { const size = Buffer.alloc(8); size.writeBigUInt64BE(BigInt(value.length)); digest.update(size); digest.update(value); }
-  }
-  assert.equal('sha256:' + digest.digest('hex'), manifest.content_lock.digest);
+  assert.equal(manifest.schema_version, 'opl.package.v2');
+  assert.equal(manifest.identity.id, 'opl-image');
+  assert.equal(manifest.content_lock, undefined);
 
   const client = new Client({ name: 'image-contract-test', version: '1' }, { capabilities: {} });
   const temporary = await mkdtemp(resolve(tmpdir(), 'opl-image-test-'));
   const workspace = resolve(temporary, 'personal data');
   const payload = resolve(temporary, 'installed plugin');
-  await cp(resolve(repoRoot, 'opl-package.json'), resolve(payload, 'opl-package.json'));
-  for (const path of manifest.content_lock.paths) {
-    await mkdir(dirname(resolve(payload, path)), { recursive: true });
-    await cp(resolve(repoRoot, path), resolve(payload, path));
+  for (const rel of PAYLOAD_ENTRIES) {
+    await cp(resolve(repoRoot, rel), resolve(payload, rel), { recursive: true });
   }
-  await cp(resolve(repoRoot, 'miniapp/dist'), resolve(payload, 'miniapp/dist'), { recursive: true });
   const serverEntry = resolve(payload, entryArg.replace('${PLUGIN_ROOT}/', ''));
   await client.connect(new StdioClientTransport({ command: 'node', args: [serverEntry], cwd: temporary, env: { ...process.env, OPL_IMAGE_WORKSPACE: workspace, OPL_IMAGE_PYTHON: process.env.OPL_IMAGE_PYTHON || 'python3' } }));
   try {

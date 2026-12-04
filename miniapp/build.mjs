@@ -1,6 +1,5 @@
 import { build } from 'esbuild';
 import { readFile, writeFile, mkdir, copyFile, readdir } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 process.chdir(dirname(fileURLToPath(import.meta.url)));
@@ -24,14 +23,3 @@ for (const [path, entry] of Object.entries(lock.packages)) {
   notices += '\n';
 }
 await writeFile(out + '/THIRD_PARTY_NOTICES.txt', notices.replace(/\r\n/g, '\n').replace(/[ \t]+$/gm, '').trimEnd() + '\n');
-const manifestPath = '../opl-package.json';
-const currentManifest = await readFile(manifestPath, 'utf8');
-const manifest = JSON.parse(currentManifest);
-const digest = createHash('sha256');
-for (const path of manifest.content_lock.paths) {
-  const name = Buffer.from(path), bytes = await readFile('../' + path);
-  for (const value of [name, bytes]) { const size = Buffer.alloc(8); size.writeBigUInt64BE(BigInt(value.length)); digest.update(size); digest.update(value); }
-}
-manifest.content_lock.digest = 'sha256:' + digest.digest('hex');
-const nextManifest = JSON.stringify(manifest, null, 2) + '\n';
-if (nextManifest !== currentManifest) await writeFile(manifestPath, nextManifest);
