@@ -2,9 +2,21 @@
 import io
 from urllib.parse import urljoin, urlparse
 
-import httpx
-from PIL import Image, ImageOps
-import safehttpx
+try:
+    import httpx
+except ModuleNotFoundError:
+    httpx = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image, ImageOps
+except ModuleNotFoundError:
+    Image = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+
+try:
+    import safehttpx
+except ModuleNotFoundError:
+    safehttpx = None  # type: ignore[assignment]
 
 MAX_BYTES = 25 * 1024 * 1024
 

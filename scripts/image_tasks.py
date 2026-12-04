@@ -11,10 +11,19 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
-import httpx
-from PIL import Image
+try:
+    import httpx
+except ModuleNotFoundError:
+    httpx = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image
+except ModuleNotFoundError:
+    Image = None  # type: ignore[assignment]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from settings import CODE_ROOT, WORKSPACE, COMFY_URL, PROFILE, PYTHON
@@ -54,10 +63,21 @@ def load(value):
 
 
 def api(method, route, **kwargs):
-    with httpx.Client(base_url=COMFY, timeout=20, trust_env=False) as client:
-        response = client.request(method, route, **kwargs)
-        response.raise_for_status()
-        return response.json() if response.content else {}
+    if httpx is not None:
+        with httpx.Client(base_url=COMFY, timeout=20, trust_env=False) as client:
+            response = client.request(method, route, **kwargs)
+            response.raise_for_status()
+            return response.json() if response.content else {}
+    data_bytes = None
+    headers = {}
+    if "json" in kwargs and kwargs["json"] is not None:
+        data_bytes = json.dumps(kwargs["json"]).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(COMFY.rstrip("/") + route, data=data_bytes, headers=headers, method=method)
+    with opener.open(req, timeout=20) as resp:
+        raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else {}
 
 
 def queue():
@@ -65,10 +85,11 @@ def queue():
 
 
 def service_status():
+    http_err = (httpx.HTTPError, OSError, urllib.error.URLError) if httpx is not None else (OSError, urllib.error.URLError)
     try:
         data = queue()
         return {"ready": True, "running": len(data.get("queue_running", [])), "pending": len(data.get("queue_pending", []))}
-    except httpx.HTTPError:
+    except http_err:
         return {"ready": False, "running": 0, "pending": 0}
 
 

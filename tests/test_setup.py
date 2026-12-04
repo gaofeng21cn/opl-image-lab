@@ -23,16 +23,10 @@ class PluginContract(unittest.TestCase):
         for required in ("plugin.json", "LOCAL_ACCESS.md", "skills/opl-image/SKILL.md", "opl-package.json"):
             self.assertTrue((CODE / required).is_file(), f"missing {required}")
         manifest = json.loads((CODE / "opl-package.json").read_text())
-        self.assertEqual(manifest["codex_surface"]["plugin_source_path"], ".")
-        self.assertTrue((CODE / manifest["presentation"]["icon_ref"]).is_file())
-        digest = hashlib.sha256()
-        for rel in manifest["content_lock"]["paths"]:
-            path = CODE / rel
-            self.assertTrue(path.is_file(), f"missing locked file: {rel}")
-            for value in (rel.encode("utf-8"), path.read_bytes()):
-                digest.update(struct.pack(">Q", len(value)))
-                digest.update(value)
-        self.assertEqual("sha256:" + digest.hexdigest(), manifest["content_lock"]["digest"])
+        self.assertEqual(manifest["schema_version"], "opl.package.v2")
+        self.assertEqual(manifest["identity"]["id"], "opl-image")
+        self.assertTrue((CODE / manifest["identity"]["icon"]).is_file())
+        self.assertNotIn("content_lock", manifest)
 
 
 class PortableSetup(unittest.TestCase):

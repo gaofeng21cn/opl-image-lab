@@ -9,7 +9,10 @@ import unittest
 import uuid
 import sys
 
-from PIL import Image
+try:
+    from PIL import Image
+except ModuleNotFoundError:
+    Image = None
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "scripts"))
@@ -44,13 +47,20 @@ class OwnerContract(unittest.TestCase):
                     result = {"prompt_id": data["prompt_id"]}
                 else: result = {}
                 self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(result).encode())
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), API)
+        self.server = None
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), API)
+        except PermissionError:
+            self.temp.cleanup()
+            self.skipTest("loopback socket blocked in sandbox")
         owner.COMFY = "http://127.0.0.1:" + str(self.server.server_port)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self):
-        self.server.shutdown(); self.server.server_close(); self.temp.cleanup()
+        if self.server is not None:
+            self.server.shutdown(); self.server.server_close()
+        self.temp.cleanup()
 
     def execute(self, operation, **data):
         return owner.execute({"operation": operation, **data})

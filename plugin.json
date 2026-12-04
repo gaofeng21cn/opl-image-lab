@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "opl-image",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local image generation and editing through a standard OPL MCP App.",
   "author": {
     "name": "Gaofeng"
