@@ -22,6 +22,8 @@ MAX_BYTES = 25 * 1024 * 1024
 
 
 async def download_public_image(url):
+    if safehttpx is None or httpx is None:
+        raise RuntimeError("下载公开图片需要安装 httpx 与 safehttpx 依赖。")
     for _ in range(6):
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
@@ -47,6 +49,8 @@ async def download_public_image(url):
 
 
 def normalize_image(data):
+    if Image is None or ImageOps is None:
+        raise RuntimeError("处理图片需要安装 Pillow (PIL) 依赖。")
     with Image.open(io.BytesIO(data)) as image:
         if image.width * image.height > 40_000_000:
             raise ValueError("图片超过 4000 万像素。")
