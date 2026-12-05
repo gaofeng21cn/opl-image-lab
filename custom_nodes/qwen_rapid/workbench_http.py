@@ -53,7 +53,7 @@ async def import_image(request):
         raw = await asyncio.wait_for(download_public_image(url), timeout=45)
         image = await asyncio.to_thread(normalize_image, raw)
         return web.Response(body=image, content_type="image/png", headers={"Cache-Control": "no-store"})
-    except (ValueError, httpx.HTTPError, OSError, UnidentifiedImageError, TimeoutError, Image.DecompressionBombError):
+    except (ValueError, RuntimeError, httpx.HTTPError, OSError, UnidentifiedImageError, TimeoutError, Image.DecompressionBombError):
         return web.json_response({"error": "无法导入该图片。请使用公开图片的直接链接（非网页地址），或将图片保存到本机后上传。最大 25 MB、4000 万像素。"}, status=400)
 
 

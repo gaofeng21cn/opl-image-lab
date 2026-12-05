@@ -20,10 +20,25 @@ try:
 except ModuleNotFoundError:
     httpx = None  # type: ignore[assignment]
 
+import struct
+
 try:
     from PIL import Image
 except ModuleNotFoundError:
     Image = None  # type: ignore[assignment]
+
+_HTTP_STATUS_ERRORS = (httpx.HTTPStatusError, urllib.error.HTTPError) if httpx is not None else (urllib.error.HTTPError,)
+_HTTP_TRANSPORT_ERRORS = (httpx.HTTPError, OSError, urllib.error.URLError) if httpx is not None else (OSError, urllib.error.URLError)
+
+
+def _image_dimensions(path: Path) -> tuple[int, int]:
+    if Image is not None:
+        with Image.open(path) as image:
+            return image.size
+    header = path.read_bytes()[:24]
+    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+        return struct.unpack(">II", header[16:24])
+    raise RuntimeError("缺少 Pillow 图像依赖，请先运行 scripts/setup.py 初始化环境。")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from settings import CODE_ROOT, WORKSPACE, COMFY_URL, PROFILE, PYTHON
@@ -85,11 +100,10 @@ def queue():
 
 
 def service_status():
-    http_err = (httpx.HTTPError, OSError, urllib.error.URLError) if httpx is not None else (OSError, urllib.error.URLError)
     try:
         data = queue()
         return {"ready": True, "running": len(data.get("queue_running", [])), "pending": len(data.get("queue_pending", []))}
-    except http_err:
+    except _HTTP_TRANSPORT_ERRORS:
         return {"ready": False, "running": 0, "pending": 0}
 
 
@@ -113,8 +127,7 @@ def resolve_asset(reference):
 
 def describe_asset(reference):
     path = resolve_asset(reference)
-    with Image.open(path) as image:
-        width, height = image.size
+    width, height = _image_dimensions(path)
     return {"asset_ref": reference, "width": width, "height": height, "path": str(path)}
 
 
@@ -200,8 +213,7 @@ def refresh(record):
                 path = ROOT / "results" / image.get("subfolder", "") / image["filename"]
                 if not path.resolve().is_relative_to((ROOT / "results").resolve()) or not path.is_file():
                     raise ValueError("生成文件不可用，请检查结果目录。")
-                with Image.open(path) as output:
-                    dimensions = output.size
+                dimensions = _image_dimensions(path)
                 record.update(status="completed", output={"asset_ref": "result:" + ident, "relative_path": path.relative_to(ROOT / "results").as_posix(), "path": str(path), "width": dimensions[0], "height": dimensions[1], "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
             else:
                 interrupted = any(event[0] == "execution_interrupted" for event in status.get("messages", []))
@@ -214,7 +226,7 @@ def refresh(record):
                 record["status"] = "queued"
             else:
                 record.update(status="unknown", message="后台未找到此任务；保留原编号，未重复提交。")
-    except httpx.HTTPError:
+    except _HTTP_TRANSPORT_ERRORS:
         record["backend_offline"] = True
         return record
     record.pop("backend_offline", None)
@@ -241,9 +253,10 @@ def submit(data):
             record.update(status="unknown", message="后台返回的任务编号不一致，请核对原任务。")
         else:
             record["status"] = "queued"
-    except httpx.HTTPStatusError as error:
-        record.update(status="failed" if error.response.status_code < 500 else "unknown", message="后台拒绝此工作流。" if error.response.status_code < 500 else "提交结果待核对，未重复发送。")
-    except httpx.HTTPError:
+    except _HTTP_STATUS_ERRORS as error:
+        status_code = getattr(getattr(error, "response", None), "status_code", None) or getattr(error, "code", 500)
+        record.update(status="failed" if status_code < 500 else "unknown", message="后台拒绝此工作流。" if status_code < 500 else "提交结果待核对，未重复发送。")
+    except _HTTP_TRANSPORT_ERRORS:
         record.update(status="unknown", message="提交结果待核对，未重复发送。")
     save(record)
     return record
@@ -313,6 +326,10 @@ def execute(data):
                 if path.stat().st_size > 64 * 1024 * 1024:
                     raise ValueError("文件过大，请从结果目录读取。")
                 return {**describe_asset(reference), "data_uri": "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()}
+            if Image is None:
+                if path.stat().st_size > 64 * 1024 * 1024:
+                    raise ValueError("文件过大，请从结果目录读取。")
+                return {**describe_asset(reference), "data_uri": "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()}
             with Image.open(path) as image:
                 image.thumbnail((1024, 1024))
                 preview = io.BytesIO()
@@ -329,6 +346,6 @@ if __name__ == "__main__":
         result = execute(json.loads(raw))
         print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
     except Exception as error:
-        message = str(error) if isinstance(error, (ValueError, FileNotFoundError)) else "操作未完成，请检查本机服务与输入。"
+        message = str(error) if isinstance(error, (ValueError, FileNotFoundError, RuntimeError)) else "操作未完成，请检查本机服务与输入。"
         print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
         sys.exit(1)

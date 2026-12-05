@@ -14,12 +14,22 @@ export const uri = 'ui://opl-image/workbench.html';
 const payloadRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const codeRoot = existsSync(resolve(payloadRoot, 'scripts/image_tasks.py')) ? payloadRoot : resolve(payloadRoot, '..');
 const root = resolve(process.env.OPL_IMAGE_WORKSPACE || (process.platform === 'darwin' ? resolve(homedir(), 'Library/Application Support/OPL Image Lab') : resolve(process.env.XDG_DATA_HOME || resolve(homedir(), '.local/share'), 'opl-image-lab')));
-let settings = {};
-try { if (existsSync(resolve(root, 'settings.json'))) settings = JSON.parse(readFileSync(resolve(root, 'settings.json'), 'utf8')); }
-catch { throw Error('Runtime settings.json is invalid. Run scripts/setup.py to repair the configuration.'); }
-const python = process.env.OPL_IMAGE_PYTHON || settings.python_executable || resolve(root, '.venv/bin/python');
+function resolvePythonExecutable() {
+  if (process.env.OPL_IMAGE_PYTHON) return process.env.OPL_IMAGE_PYTHON;
+  let settings = {};
+  const settingsPath = resolve(root, 'settings.json');
+  if (existsSync(settingsPath)) {
+    try { settings = JSON.parse(readFileSync(settingsPath, 'utf8')); }
+    catch { throw Error('Runtime settings.json is invalid. Run scripts/setup.py to repair the configuration.'); }
+  }
+  if (settings.python_executable && existsSync(settings.python_executable)) return settings.python_executable;
+  const venvPython = resolve(root, '.venv/bin/python');
+  return existsSync(venvPython) ? venvPython : 'python3';
+}
 export function invoke(operation, input = {}) {
   return new Promise((accept, reject) => {
+    let python;
+    try { python = resolvePythonExecutable(); } catch (err) { reject(err); return; }
     const child = spawn(python, [resolve(codeRoot, 'scripts/image_tasks.py')], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, OPL_IMAGE_WORKSPACE: root } });
     const chunks = []; let bytes = 0;
     const timeout = setTimeout(() => { child.kill(); reject(new Error('操作结果待核对，请查询原任务，避免重复生成。')); }, 55000);
