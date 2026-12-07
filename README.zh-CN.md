@@ -16,6 +16,14 @@ OPL Image Lab是一款本地优先的 OPL 图像 MiniApp，提供文生图和自
 
 公开仓库只包含应用、ComfyUI 适配器、模型配置、测试和安装工具。模型文件、提示词、原始照片、生成图像、任务历史和运行日志保存在用户选择的本机工作区，不纳入仓库。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-image-lab-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-image-lab-overview.png" />
+    <img src="assets/branding/opl-image-lab-overview.png" alt="OPL Image Lab 本地图像工作流总览" width="100%" />
+  </picture>
+</p>
+
 ## 功能
 
 - 使用本机 Qwen Image Edit Rapid AIO 工作流文生图和编辑照片。

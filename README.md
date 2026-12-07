@@ -16,6 +16,14 @@ OPL Image Lab is a local-first image-generation and natural-language editing Min
 
 The public project contains the app, ComfyUI adapter, model-profile metadata, tests, and setup tools. Model files, prompts, source photos, generated images, task history, and runtime logs live in a user-selected local workspace and are not added to the repository.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-image-lab-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-image-lab-overview.png" />
+    <img src="assets/branding/opl-image-lab-overview.png" alt="OPL Image Lab local workflow overview" width="100%" />
+  </picture>
+</p>
+
 ## Features
 
 - Text-to-image and image editing through the local Qwen Image Edit Rapid AIO workflow.
