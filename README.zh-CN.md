@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-image-lab-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-image-lab-logo.png" />
-    <img src="assets/branding/opl-image-lab-logo.png" alt="OPL Image Lab logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-image-lab-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-image-lab-logo.webp" />
+    <img src="assets/branding/opl-image-lab-logo.webp" alt="OPL Image Lab logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -18,9 +18,9 @@ OPL Image Lab是一款本地优先的 OPL 图像 MiniApp，提供文生图和自
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-image-lab-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-image-lab-overview.png" />
-    <img src="assets/branding/opl-image-lab-overview.png" alt="OPL Image Lab 本地图像工作流总览" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-image-lab-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-image-lab-overview.webp" />
+    <img src="assets/branding/opl-image-lab-overview.webp" alt="OPL Image Lab 本地图像工作流总览" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
