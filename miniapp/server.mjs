@@ -4,16 +4,44 @@ import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@model
 import { z } from 'zod';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { resolve, dirname } from 'node:path';
 
 export const uri = 'ui://opl-image/workbench.html';
-// Installed payload is self-contained; runtime data stays outside its cache.
+// Installed payload is self-contained; runtime data stays outside its cache under OPLPaths.
 const payloadRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const codeRoot = existsSync(resolve(payloadRoot, 'scripts/image_tasks.py')) ? payloadRoot : resolve(payloadRoot, '..');
-const root = resolve(process.env.OPL_IMAGE_WORKSPACE || (process.platform === 'darwin' ? resolve(homedir(), 'Library/Application Support/OPL Image Lab') : resolve(process.env.XDG_DATA_HOME || resolve(homedir(), '.local/share'), 'opl-image-lab')));
+
+function adoptLegacyDir(canonical, legacy) {
+  if (existsSync(canonical)) return canonical;
+  try {
+    if (existsSync(legacy) && !lstatSync(legacy).isSymbolicLink()) {
+      mkdirSync(dirname(canonical), { recursive: true });
+      renameSync(legacy, canonical);
+      try { symlinkSync(canonical, legacy, 'dir'); } catch {}
+      return canonical;
+    }
+  } catch {
+    if (existsSync(legacy)) return legacy;
+  }
+  return canonical;
+}
+
+export function resolveDefaultWorkspace(env = process.env, platform = process.platform, home = homedir()) {
+  if (env.OPL_IMAGE_WORKSPACE?.trim()) return resolve(env.OPL_IMAGE_WORKSPACE.trim());
+  if (env.OPL_DATA_HOME?.trim()) return resolve(env.OPL_DATA_HOME.trim(), 'opl-image-lab');
+  if (env.OPL_HOME?.trim()) return resolve(env.OPL_HOME.trim(), 'data/opl-image-lab');
+  if (platform === 'darwin') {
+    const appSupport = resolve(home, 'Library/Application Support');
+    return adoptLegacyDir(resolve(appSupport, 'OPL/data/opl-image-lab'), resolve(appSupport, 'OPL Image Lab'));
+  }
+  const xdgBase = env.XDG_DATA_HOME?.trim() ? resolve(env.XDG_DATA_HOME.trim()) : resolve(home, '.local/share');
+  return adoptLegacyDir(resolve(xdgBase, 'opl/opl-image-lab'), resolve(xdgBase, 'opl-image-lab'));
+}
+
+const root = resolveDefaultWorkspace();
 function resolvePythonExecutable() {
   if (process.env.OPL_IMAGE_PYTHON) return process.env.OPL_IMAGE_PYTHON;
   let settings = {};
@@ -52,7 +80,7 @@ function result(value) {
 }
 const id = z.string().uuid();
 export function createServer() {
-  const server = new McpServer({ name: 'opl-image', version: '0.1.0' }, {
+  const server = new McpServer({ name: 'opl-image', version: '0.1.1' }, {
     instructions: '本机 Qwen 图片生成与编辑。open_image_workbench 打开标准图片 MiniApp。生成前查询服务状态；image_control start 只启动本机服务。使用 image_import 登记图片后将 asset_ref 交给 image_generate。每次新任务使用新 UUID；未知结果使用同一 task_id 查询，禁止自动重发。仅取消指定任务。释放内存/停止服务影响所有页面，忙时拒绝。照片与指令在本机处理。',
   });
   registerAppResource(server, 'image-workbench', uri, {}, async () => ({ contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(new URL('./index.html', import.meta.url), 'utf8'), _meta: { ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } } } }] }));

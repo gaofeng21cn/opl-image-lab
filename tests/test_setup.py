@@ -1,9 +1,7 @@
 """Exercise first-run setup without weights, network access, or a personal checkout."""
-import hashlib
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -49,5 +47,25 @@ class PortableSetup(unittest.TestCase):
             self.assertEqual(data["workspace"], str(workspace.resolve()))
             self.assertEqual(data["advanced_url"], "http://127.0.0.1:29345")
 
+    def test_opl_paths_canonical_and_lossless_legacy_adoption(self):
+        if str(CODE / "scripts") not in sys.path:
+            sys.path.insert(0, str(CODE / "scripts"))
+        import settings as image_settings
 
-if __name__ == "__main__": unittest.main()
+        with tempfile.TemporaryDirectory(prefix="opl-image-paths-") as temp:
+            home = Path(temp) / "home"
+            fresh = image_settings.resolve_default_workspace(home=home, env={}, platform="darwin")
+            self.assertEqual(fresh, home / "Library/Application Support/OPL/data/opl-image-lab")
+
+            legacy = home / "Library/Application Support/OPL Image Lab"
+            legacy.mkdir(parents=True)
+            (legacy / "settings.json").write_text('{"comfy_port":28888}')
+            adopted = image_settings.resolve_default_workspace(home=home, env={}, platform="darwin")
+            self.assertEqual(adopted, home / "Library/Application Support/OPL/data/opl-image-lab")
+            self.assertTrue((adopted / "settings.json").is_file())
+            self.assertTrue(legacy.is_symlink())
+            self.assertEqual(legacy.resolve(), adopted.resolve())
+
+
+if __name__ == "__main__":
+    unittest.main()

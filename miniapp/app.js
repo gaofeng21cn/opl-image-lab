@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 
 const $ = id => document.getElementById(id);
-const app = new App({ name: 'OPL Image Lab', version: '0.1.0' }, { availableDisplayModes: ['inline', 'fullscreen'] });
+const app = new App({ name: 'OPL Image Lab', version: '0.1.1' }, { availableDisplayModes: ['inline', 'fullscreen'] });
 const labels = { submitting: '正在提交', queued: '排队中', running: '正在生成', completed: '生成完成', failed: '生成失败', cancelled: '已取消', cancel_requested: '正在取消', unknown: '结果待核对' };
 const active = new Set(['submitting', 'queued', 'running', 'cancel_requested', 'unknown']);
 const state = { ready: false, input: null, task: null, view: 'result', busy: false, selection: 0, original: null, output: null, advancedUrl: null };

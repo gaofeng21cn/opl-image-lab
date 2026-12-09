@@ -66,7 +66,7 @@ npm run build
 npm test
 ```
 
-When `OPL_IMAGE_WORKSPACE` is set, it selects the per-user data directory. Otherwise the default is `~/Library/Application Support/OPL Image Lab` on macOS or `$XDG_DATA_HOME/opl-image-lab` on Linux. Code checkout and personal data remain separate. `OPL_IMAGE_PYTHON` can select the runtime Python explicitly.
+When `OPL_IMAGE_WORKSPACE` is set, it selects the per-user data directory. Otherwise the default follows OPLPaths (`~/Library/Application Support/OPL/data/opl-image-lab` on macOS or `$XDG_DATA_HOME/opl/opl-image-lab` on Linux, losslessly adopting any existing `~/Library/Application Support/OPL Image Lab` or `$XDG_DATA_HOME/opl-image-lab` directory via compatibility symlink). Code checkout and personal data remain separate. `OPL_IMAGE_PYTHON` can select the runtime Python explicitly.
 
 To install inference dependencies and the model into the selected workspace, run `python3 scripts/setup.py --with-inference --download-model`. Setup checks out the pinned ComfyUI revision. Its Python dependencies are resolved by pip; this is not a full reproducible environment lock. The weight's exact Hugging Face revision, size and SHA-256 are recorded in [model-profile.json](model-profile.json); the downloader verifies these before accepting the file. Set `OPL_IMAGE_WORKSPACE` before both setup and plugin use when choosing a nondefault workspace.
 

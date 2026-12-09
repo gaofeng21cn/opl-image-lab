@@ -65,7 +65,7 @@ npm run build
 npm test
 ```
 
-设置 `OPL_IMAGE_WORKSPACE` 可指定运行数据目录。未设置时，macOS 默认 `~/Library/Application Support/OPL Image Lab`，Linux 默认 `$XDG_DATA_HOME/opl-image-lab`。源码与个人数据分开；`OPL_IMAGE_PYTHON` 可指定解释器。
+设置 `OPL_IMAGE_WORKSPACE` 可指定运行数据目录。未设置时默认遵循 OPLPaths（macOS 为 `~/Library/Application Support/OPL/data/opl-image-lab`，Linux 为 `$XDG_DATA_HOME/opl/opl-image-lab`；已有旧版 `~/Library/Application Support/OPL Image Lab` 或 `$XDG_DATA_HOME/opl-image-lab` 目录会自动无损收编并建立兼容符号链接）。源码与个人数据分开；`OPL_IMAGE_PYTHON` 可指定解释器。
 
 运行 `python3 scripts/setup.py --with-inference --download-model` 可安装推理依赖并下载模型。ComfyUI 固定到记录的 revision，Python 依赖由 pip 解析，尚非完整环境锁定。模型精确 Hugging Face revision、文件大小和 SHA-256 见 [model-profile.json](model-profile.json)，下载后会校验。使用非默认工作区时，在 setup 和插件使用前设置同一个 `OPL_IMAGE_WORKSPACE`。
 
