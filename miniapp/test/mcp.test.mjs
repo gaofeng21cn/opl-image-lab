@@ -30,6 +30,9 @@ test('installed payload exposes standard UI and the same local owner to a no-UI 
   assert.equal(manifest.schema_version, 'opl.package.v2');
   assert.equal(manifest.identity.id, 'opl-image');
   assert.equal(manifest.content_lock, undefined);
+  assert.equal(manifest.ui.surfaces, undefined);
+  assert.equal(manifest.ui.mcp_apps[0].id, 'opl-image.workbench');
+  assert.equal(manifest.ui.mcp_apps[0].resource_uri, 'ui://opl-image/workbench.html');
 
   const client = new Client({ name: 'image-contract-test', version: '1' }, { capabilities: {} });
   const temporary = await mkdtemp(resolve(tmpdir(), 'opl-image-test-'));

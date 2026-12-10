@@ -70,6 +70,10 @@ When `OPL_IMAGE_WORKSPACE` is set, it selects the per-user data directory. Other
 
 To install inference dependencies and the model into the selected workspace, run `python3 scripts/setup.py --with-inference --download-model`. Setup checks out the pinned ComfyUI revision. Its Python dependencies are resolved by pip; this is not a full reproducible environment lock. The weight's exact Hugging Face revision, size and SHA-256 are recorded in [model-profile.json](model-profile.json); the downloader verifies these before accepting the file. Set `OPL_IMAGE_WORKSPACE` before both setup and plugin use when choosing a nondefault workspace.
 
+### Remote Fleet ComfyUI node
+
+Thin clients (such as a MacBook Air without the 28.4 GB local weight checkout) can route generation and editing jobs to an existing ComfyUI GPU node over LAN or Tailscale by setting `OPL_IMAGE_COMFY_URL` (or `"comfy_url"` in the workspace `settings.json` pointing to the remote host and port, such as port `8188`). In remote node mode, input images are staged via ComfyUI's multipart `/upload/image` endpoint, completed PNGs are pulled back into the local workspace `results/` directory via `/view`, and remote process start/shutdown controls are disabled on the client while model memory release (`/free`) remains available when the queue is idle.
+
 ## Runtime behavior
 
 The default model configuration is Qwen Rapid AIO NSFW v23, 768 px, 4 steps, CFG 1. It supports both text-to-image and image editing. Models and user images stay on the configured local machine. Image URL import accepts public HTTP(S) sources only, validates every redirect target, and enforces byte and pixel limits.

@@ -69,6 +69,10 @@ npm test
 
 运行 `python3 scripts/setup.py --with-inference --download-model` 可安装推理依赖并下载模型。ComfyUI 固定到记录的 revision，Python 依赖由 pip 解析，尚非完整环境锁定。模型精确 Hugging Face revision、文件大小和 SHA-256 见 [model-profile.json](model-profile.json)，下载后会校验。使用非默认工作区时，在 setup 和插件使用前设置同一个 `OPL_IMAGE_WORKSPACE`。
 
+### 连接远端 Fleet ComfyUI 节点
+
+轻薄本（如未在本机部署 28.4 GB 权重的 MacBook Air）可通过环境变量 `OPL_IMAGE_COMFY_URL` 或工作区 `settings.json` 中的 `"comfy_url"`（指向目标主机与 `8188` 等服务端口）直接连接局域网或 Tailscale 内的 Fleet 大显存 ComfyUI 节点（M4 Max 或 Windows 4090）。远端节点模式下，待编辑原图通过 `/upload/image` 自动上传暂存，生成结果通过 `/view` 自动拉回本机 `results/` 目录归档；客户端禁用远端进程启停按钮以防误停共享节点，队列空闲时仍可调用「释放模型内存」（`/free`）。
+
 ## 运行行为
 
 默认 Qwen Rapid AIO NSFW v23，768 像素、4 步、CFG 1，支持文生图和照片编辑。模型与用户图像留在配置的本机。网络导入仅接受公开 HTTP(S) 地址，逐跳验证重定向目标，并限制文件大小和像素数。

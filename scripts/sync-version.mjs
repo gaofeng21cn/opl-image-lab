@@ -17,6 +17,28 @@ if (!semverRe.test(version)) {
   process.exit(1);
 }
 
+// Enforce canonical opl.package.v2 ui.mcp_apps contract (forbid deprecated draft ui.surfaces)
+if (oplPkg?.ui?.surfaces !== undefined) {
+  drifts.push('opl-package.json: deprecated ui.surfaces must be migrated to ui.mcp_apps');
+}
+const mcpServerIds = new Set((oplPkg?.provides?.mcp_servers ?? []).map(s => s?.id).filter(Boolean));
+const mcpApps = oplPkg?.ui?.mcp_apps;
+if (!Array.isArray(mcpApps) || mcpApps.length === 0) {
+  drifts.push('opl-package.json: ui.mcp_apps must declare at least one MCP App entry');
+} else {
+  for (const app of mcpApps) {
+    if (!app?.id || !app?.title?.['zh-CN'] || !app?.title?.['en-US']) {
+      drifts.push(`opl-package.json: ui.mcp_apps entry ${JSON.stringify(app?.id)} missing id or bilingual title`);
+    }
+    if (!mcpServerIds.has(app?.mcp_server_id)) {
+      drifts.push(`opl-package.json: ui.mcp_apps[${app?.id}] references unknown mcp_server_id=${JSON.stringify(app?.mcp_server_id)}`);
+    }
+    if (typeof app?.resource_uri !== 'string' || !/^ui:\/\/[a-z0-9][a-z0-9._-]*\/.+$/.test(app.resource_uri)) {
+      drifts.push(`opl-package.json: ui.mcp_apps[${app?.id}] has invalid resource_uri=${JSON.stringify(app?.resource_uri)}`);
+    }
+  }
+}
+
 function syncJsonVersion(relPath, updater) {
   const fullPath = resolve(root, relPath);
   if (!existsSync(fullPath)) return;

@@ -80,7 +80,7 @@ function result(value) {
 }
 const id = z.string().uuid();
 export function createServer() {
-  const server = new McpServer({ name: 'opl-image', version: '0.1.1' }, {
+  const server = new McpServer({ name: 'opl-image', version: '0.1.2' }, {
     instructions: '本机 Qwen 图片生成与编辑。open_image_workbench 打开标准图片 MiniApp。生成前查询服务状态；image_control start 只启动本机服务。使用 image_import 登记图片后将 asset_ref 交给 image_generate。每次新任务使用新 UUID；未知结果使用同一 task_id 查询，禁止自动重发。仅取消指定任务。释放内存/停止服务影响所有页面，忙时拒绝。照片与指令在本机处理。',
   });
   registerAppResource(server, 'image-workbench', uri, {}, async () => ({ contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(new URL('./index.html', import.meta.url), 'utf8'), _meta: { ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } } } }] }));

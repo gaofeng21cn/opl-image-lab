@@ -11,7 +11,7 @@ import urllib.request
 
 import psutil
 
-from settings import CODE_ROOT, WORKSPACE, PYTHON, COMFY_SOURCE, COMFY_PORT, REDIRECT_PORT, COMFY_URL, SETTINGS
+from settings import CODE_ROOT, WORKSPACE, PYTHON, COMFY_SOURCE, COMFY_PORT, REDIRECT_PORT, COMFY_URL, COMFY_IS_LOCAL, SETTINGS
 
 ROOT = WORKSPACE
 RUNTIME = ROOT / "runtime"
@@ -54,8 +54,17 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = json.loads(STATE.read_text()) if STATE.exists() else {}
         if args.action == "status":
-            print(json.dumps({name: {"owned": bool(owned(name, state.get(name, {}))), "ready": ready(name)} for name in COMMANDS}, ensure_ascii=False))
+            print(json.dumps({
+                name: {
+                    "owned": bool(owned(name, state.get(name, {}))) if (name != "comfy" or COMFY_IS_LOCAL) else False,
+                    "ready": ready(name),
+                    **({"remote": not COMFY_IS_LOCAL, "url": COMFY_URL} if name == "comfy" else {}),
+                }
+                for name in COMMANDS
+            }, ensure_ascii=False))
             return
+        if not COMFY_IS_LOCAL:
+            raise SystemExit(f"当前已配置远端 ComfyUI 节点（{COMFY_URL}），无需在本机启停本地推理进程。")
         if args.action == "stop":
             if owned("comfy", state.get("comfy", {})) and ready("comfy"):
                 try:

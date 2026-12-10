@@ -1,10 +1,10 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 
 const $ = id => document.getElementById(id);
-const app = new App({ name: 'OPL Image Lab', version: '0.1.1' }, { availableDisplayModes: ['inline', 'fullscreen'] });
+const app = new App({ name: 'OPL Image Lab', version: '0.1.2' }, { availableDisplayModes: ['inline', 'fullscreen'] });
 const labels = { submitting: '正在提交', queued: '排队中', running: '正在生成', completed: '生成完成', failed: '生成失败', cancelled: '已取消', cancel_requested: '正在取消', unknown: '结果待核对' };
 const active = new Set(['submitting', 'queued', 'running', 'cancel_requested', 'unknown']);
-const state = { ready: false, input: null, task: null, view: 'result', busy: false, selection: 0, original: null, output: null, advancedUrl: null };
+const state = { ready: false, remote: false, input: null, task: null, view: 'result', busy: false, selection: 0, original: null, output: null, advancedUrl: null };
 let polling = false;
 
 function theme(context = {}) {
@@ -35,10 +35,11 @@ function render() {
   $('reuse').disabled = state.busy || !state.output;
   $('download').disabled = state.busy || !state.output;
   $('clear-input').disabled = state.busy || !state.input;
-  $('start').disabled = state.busy || state.ready;
-  $('start').hidden = state.ready;
+  $('start').disabled = state.busy || state.ready || state.remote;
+  $('start').hidden = state.ready || state.remote;
   $('release').disabled = state.busy || !state.ready;
-  $('stop').disabled = state.busy || !state.ready;
+  $('stop').disabled = state.busy || !state.ready || state.remote;
+  $('stop').hidden = state.remote;
   $('input-label').textContent = state.input ? `${state.input.width} × ${state.input.height} · 待编辑图片` : '点击、拖入或粘贴图片';
   $('input-thumbnail').hidden = !state.input?.data_uri;
   if (state.input?.data_uri) $('input-thumbnail').src = state.input.data_uri;
@@ -52,7 +53,8 @@ function render() {
   $('show-original').disabled = !state.original;
   $('show-compare').disabled = !state.original || !state.output;
   const task = state.task;
-  $('task-status').textContent = task ? `${labels[task.status] || task.status}${task.backend_offline ? ' · 后台离线，记录已保留' : ''}${task.message ? ' · ' + task.message : ''}${task.output ? ` · ${task.output.width} × ${task.output.height}` : ''}` : '图片与指令在本机处理。';
+  const idleCopy = state.remote ? '已连接远端推理节点，原图与生成结果保存在本机工作区。' : '图片与指令在本机处理。';
+  $('task-status').textContent = task ? `${labels[task.status] || task.status}${task.backend_offline ? ' · 后台离线，记录已保留' : ''}${task.message ? ' · ' + task.message : ''}${task.output ? ` · ${task.output.width} × ${task.output.height}` : ''}` : idleCopy;
 }
 async function context() {
   try { await app.updateModelContext({ structuredContent: { navigation: { task_id: state.task?.task_id, image_ref: state.input?.asset_ref }, selection: { task_id: state.task?.task_id, status: state.task?.status, input_ref: state.input?.asset_ref, output_ref: state.task?.output?.asset_ref } } }); } catch { /* Reopening still reads the domain owner. */ }
@@ -60,9 +62,10 @@ async function context() {
 async function status() {
   const data = await call('image_status');
   state.ready = data.service.ready;
+  state.remote = Boolean(data.remote);
   state.advancedUrl = data.advanced_url;
-  $('model-info').textContent = `${data.model} · 本机推理`;
-  $('service').textContent = state.ready ? (data.service.running || data.service.pending ? `运行 ${data.service.running} · 排队 ${data.service.pending}` : '本机服务已就绪') : '本机服务未启动';
+  $('model-info').textContent = `${data.model} · ${state.remote ? '远端节点推理' : '本机推理'}`;
+  $('service').textContent = state.ready ? (data.service.running || data.service.pending ? `运行 ${data.service.running} · 排队 ${data.service.pending}` : (state.remote ? '远端节点已就绪' : '本机服务已就绪')) : (state.remote ? '远端节点未就绪' : '本机服务未启动');
   render();
 }
 async function image(reference) { return call('image_read_asset', { asset_ref: reference }); }

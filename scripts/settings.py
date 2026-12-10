@@ -1,13 +1,15 @@
-"""Locate installed code and per-user data under OPLPaths without a checkout-specific path."""
+"""Locate installed code, per-user data under OPLPaths, and local or remote ComfyUI endpoints."""
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import urllib.parse
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 SLUG = "opl-image-lab"
 LEGACY_MACOS_NAME = "OPL Image Lab"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def _adopt_legacy_dir(canonical: Path, legacy: Path) -> Path:
@@ -63,6 +65,58 @@ def default_workspace() -> Path:
     return resolve_default_workspace()
 
 
+def parse_port(settings: dict, name: str, default: int) -> int:
+    value = settings.get(name, default)
+    if type(value) is not int or not 1024 <= value <= 65535:
+        raise ValueError(f"Invalid local port: {name}")
+    return value
+
+
+def resolve_comfy_endpoint(
+    settings: dict,
+    env: dict[str, str] | None = None,
+    default_port: int = 28189,
+) -> tuple[str, bool]:
+    """Return `(comfy_base_url, is_local_managed)`.
+
+    Precedence:
+    1. `OPL_IMAGE_COMFY_URL` environment variable
+    2. `comfy_url` in workspace `settings.json`
+    3. Local managed loopback instance `http://127.0.0.1:<comfy_port>`
+    """
+    resolved_env = os.environ if env is None else env
+    raw_override = resolved_env.get("OPL_IMAGE_COMFY_URL", "").strip()
+    if not raw_override:
+        cfg_url = settings.get("comfy_url")
+        if cfg_url is not None:
+            if not isinstance(cfg_url, str):
+                raise ValueError("comfy_url must be a URL string.")
+            raw_override = cfg_url.strip()
+
+    if not raw_override:
+        return f"http://127.0.0.1:{default_port}", True
+
+    parsed = urllib.parse.urlsplit(raw_override)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Invalid ComfyUI URL: expected http or https endpoint with host.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Invalid ComfyUI URL: credentials, query strings, and fragments are not allowed.")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("Invalid ComfyUI URL port.")
+
+    clean_path = parsed.path.rstrip("/")
+    normalized = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, clean_path, "", ""))
+    # Any explicit comfy_url pointing to a non-loopback host (or explicitly marked remote) runs in remote node mode.
+    is_local = (
+        parsed.scheme == "http"
+        and parsed.hostname.lower() in _LOOPBACK_HOSTS
+        and not clean_path
+        and (parsed.port or 80) == default_port
+        and not settings.get("comfy_remote", False)
+    )
+    return normalized, is_local
+
+
 WORKSPACE = resolve_default_workspace().resolve()
 SETTINGS_FILE = WORKSPACE / "settings.json"
 SETTINGS = json.loads(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}
@@ -70,16 +124,13 @@ PROFILE = json.loads((CODE_ROOT / "model-profile.json").read_text())
 
 
 def port(name, default):
-    value = SETTINGS.get(name, default)
-    if type(value) is not int or not 1024 <= value <= 65535:
-        raise ValueError(f"Invalid local port: {name}")
-    return value
+    return parse_port(SETTINGS, name, default)
 
 
 COMFY_PORT = port("comfy_port", 28189)
 REDIRECT_PORT = port("redirect_port", 7861)
 if COMFY_PORT == REDIRECT_PORT:
     raise ValueError("ComfyUI and redirect ports must be different.")
-COMFY_URL = f"http://127.0.0.1:{COMFY_PORT}"
+COMFY_URL, COMFY_IS_LOCAL = resolve_comfy_endpoint(SETTINGS, default_port=COMFY_PORT)
 PYTHON = Path(os.environ.get("OPL_IMAGE_PYTHON") or SETTINGS.get("python_executable") or WORKSPACE / ".venv/bin/python")
 COMFY_SOURCE = Path(SETTINGS.get("comfy_source") or WORKSPACE / "upstream/ComfyUI").expanduser().resolve()

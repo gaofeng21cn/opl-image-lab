@@ -2,24 +2,38 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "opl-image",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "intent": "app",
     "name": {
       "zh-CN": "OPL Image Lab",
       "en-US": "OPL Image Lab"
     },
     "summary": {
-      "zh-CN": "本机文生图、自然语言编辑和结果比较。",
-      "en-US": "Local image generation, natural-language editing, and comparison."
+      "zh-CN": "本机或局域网算力节点文生图、自然语言编辑和结果比较。",
+      "en-US": "Local or LAN Fleet node image generation, natural-language editing, and comparison."
     },
     "routing_summary": {
-      "zh-CN": "本机文生图、自然语言编辑和结果比较。",
-      "en-US": "Local image generation, natural-language editing, and comparison."
+      "zh-CN": "本机或局域网算力节点文生图、自然语言编辑和结果比较。",
+      "en-US": "Local or LAN Fleet node image generation, natural-language editing, and comparison."
     },
     "publisher": "gaofeng21cn",
     "license": "Apache-2.0",
     "icon": "assets/branding/opl-image-lab-logo.png",
-    "repository": "https://github.com/gaofeng21cn/opl-image-lab"
+    "repository": "https://github.com/gaofeng21cn/opl-image-lab",
+    "home_shortcuts": [
+      {
+        "id": "open_image_workbench",
+        "label": {
+          "zh-CN": "打开图像工坊",
+          "en-US": "Open Image Lab"
+        },
+        "default_visible": true,
+        "target": {
+          "kind": "mcp_app",
+          "ref": "opl-image.workbench"
+        }
+      }
+    ]
   },
   "dependencies": {
     "opl_base": "^2.0.0"
@@ -47,14 +61,25 @@
     ]
   },
   "ui": {
-    "surfaces": [
+    "mcp_apps": [
       {
         "id": "opl-image.workbench",
-        "kind": "mcp_app",
+        "title": {
+          "zh-CN": "OPL Image Lab · 图像工坊",
+          "en-US": "OPL Image Lab Workbench"
+        },
+        "mcp_server_id": "opl-image",
         "resource_uri": "ui://opl-image/workbench.html",
-        "direct_entry": true
+        "host_capabilities": [
+          "theme_sync",
+          "workspace_read"
+        ]
       }
     ]
+  },
+  "distribution": {
+    "oci": "ghcr.io/gaofeng21cn/one-person-lab-packages/opl-image",
+    "visibility": "public"
   },
   "host_hints": {
     "codex": {

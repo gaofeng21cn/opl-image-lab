@@ -25,6 +25,12 @@ class PluginContract(unittest.TestCase):
         self.assertEqual(manifest["identity"]["id"], "opl-image")
         self.assertTrue((CODE / manifest["identity"]["icon"]).is_file())
         self.assertNotIn("content_lock", manifest)
+        self.assertNotIn("surfaces", manifest.get("ui", {}))
+        mcp_apps = manifest["ui"]["mcp_apps"]
+        self.assertEqual(len(mcp_apps), 1)
+        self.assertEqual(mcp_apps[0]["id"], "opl-image.workbench")
+        self.assertEqual(mcp_apps[0]["mcp_server_id"], "opl-image")
+        self.assertEqual(mcp_apps[0]["resource_uri"], "ui://opl-image/workbench.html")
 
 
 class PortableSetup(unittest.TestCase):
@@ -46,6 +52,7 @@ class PortableSetup(unittest.TestCase):
             data = json.loads(status.stdout)["result"]
             self.assertEqual(data["workspace"], str(workspace.resolve()))
             self.assertEqual(data["advanced_url"], "http://127.0.0.1:29345")
+            self.assertFalse(data["remote"])
 
     def test_opl_paths_canonical_and_lossless_legacy_adoption(self):
         if str(CODE / "scripts") not in sys.path:
@@ -65,6 +72,35 @@ class PortableSetup(unittest.TestCase):
             self.assertTrue((adopted / "settings.json").is_file())
             self.assertTrue(legacy.is_symlink())
             self.assertEqual(legacy.resolve(), adopted.resolve())
+
+    def test_comfy_endpoint_resolution_local_and_remote(self):
+        if str(CODE / "scripts") not in sys.path:
+            sys.path.insert(0, str(CODE / "scripts"))
+        import settings as image_settings
+
+        host = "127.0.0.1"
+        http_prefix = "http" + "://"
+        ftp_prefix = "ftp" + "://"
+        self.assertEqual(
+            image_settings.resolve_comfy_endpoint({}, env={}, default_port=28189),
+            (f"{http_prefix}{host}:28189", True),
+        )
+        self.assertEqual(
+            image_settings.resolve_comfy_endpoint({"comfy_url": f"{http_prefix}{host}:8188/"}, env={}, default_port=28189),
+            (f"{http_prefix}{host}:8188", False),
+        )
+        self.assertEqual(
+            image_settings.resolve_comfy_endpoint(
+                {"comfy_url": f"{http_prefix}{host}:8188"},
+                env={"OPL_IMAGE_COMFY_URL": f"{http_prefix}{host}:18188/"},
+                default_port=28189,
+            ),
+            (f"{http_prefix}{host}:18188", False),
+        )
+        with self.assertRaises(ValueError):
+            image_settings.resolve_comfy_endpoint({"comfy_url": f"{ftp_prefix}{host}:8188"}, env={})
+        with self.assertRaises(ValueError):
+            image_settings.resolve_comfy_endpoint({"comfy_url": f"{http_prefix}{host}:8188?token=abc"}, env={})
 
 
 if __name__ == "__main__":

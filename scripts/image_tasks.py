@@ -1,4 +1,4 @@
-"""JSON owner for the local image App; ComfyUI remains the execution authority."""
+"""JSON owner for the OPL Image Lab App; local or configured LAN/Fleet ComfyUI remains execution authority."""
 import asyncio
 import base64
 import copy
@@ -8,10 +8,12 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -19,8 +21,6 @@ try:
     import httpx
 except ModuleNotFoundError:
     httpx = None  # type: ignore[assignment]
-
-import struct
 
 try:
     from PIL import Image
@@ -40,15 +40,17 @@ def _image_dimensions(path: Path) -> tuple[int, int]:
         return struct.unpack(">II", header[16:24])
     raise RuntimeError("缺少 Pillow 图像依赖，请先运行 scripts/setup.py 初始化环境。")
 
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from settings import CODE_ROOT, WORKSPACE, COMFY_URL, PROFILE, PYTHON
+from settings import CODE_ROOT, WORKSPACE, COMFY_URL, COMFY_IS_LOCAL, PROFILE, PYTHON  # noqa: E402
 
 ROOT = WORKSPACE
 sys.path.insert(0, str(CODE_ROOT / "custom_nodes/qwen_rapid"))
-from image_io import MAX_BYTES, download_public_image, normalize_image
+from image_io import MAX_BYTES, download_public_image, normalize_image  # noqa: E402
 
 STATE = ROOT / "runtime/agent-app"
 COMFY = COMFY_URL
+IS_LOCAL = COMFY_IS_LOCAL
 ACTIVE = {"submitting", "queued", "running", "unknown", "cancel_requested"}
 
 
@@ -77,22 +79,80 @@ def load(value):
     return json.loads(path.read_text())
 
 
-def api(method, route, **kwargs):
+def _request_bytes(method: str, route: str, *, data_bytes: bytes | None = None, headers: dict[str, str] | None = None, timeout: int = 30) -> bytes:
+    req_headers = dict(headers or {})
     if httpx is not None:
-        with httpx.Client(base_url=COMFY, timeout=20, trust_env=False) as client:
-            response = client.request(method, route, **kwargs)
+        with httpx.Client(base_url=COMFY, timeout=timeout, trust_env=False) as client:
+            response = client.request(method, route, content=data_bytes, headers=req_headers)
             response.raise_for_status()
-            return response.json() if response.content else {}
+            return response.content
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(COMFY.rstrip("/") + route, data=data_bytes, headers=req_headers, method=method)
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def api(method, route, **kwargs):
     data_bytes = None
     headers = {}
     if "json" in kwargs and kwargs["json"] is not None:
         data_bytes = json.dumps(kwargs["json"]).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(COMFY.rstrip("/") + route, data=data_bytes, headers=headers, method=method)
-    with opener.open(req, timeout=20) as resp:
-        raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    raw = _request_bytes(method, route, data_bytes=data_bytes, headers=headers, timeout=20)
+    return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def upload_remote_input(local_png: Path) -> str:
+    """Stage an input PNG onto a remote ComfyUI node via standard `POST /upload/image`."""
+    boundary = "----OplImageLabBoundary" + uuid.uuid4().hex
+    png_bytes = local_png.read_bytes()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"subfolder\"\r\n\r\nagent-app\r\n".encode("utf-8"),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n".encode("utf-8"),
+        (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"image\"; filename=\"{local_png.name}\"\r\n"
+            f"Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8")
+        + png_bytes
+        + f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+    raw = _request_bytes(
+        "POST",
+        "/upload/image",
+        data_bytes=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        timeout=45,
+    )
+    meta = json.loads(raw.decode("utf-8")) if raw else {}
+    uploaded_name = Path(str(meta.get("name") or local_png.name)).name
+    subfolder = str(meta.get("subfolder") if meta.get("subfolder") is not None else "agent-app").strip("/")
+    return f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name
+
+
+def fetch_remote_output(image_meta: dict) -> Path:
+    """Download a completed output PNG from a remote ComfyUI node (`GET /view`) into local `results/`."""
+    filename = Path(str(image_meta["filename"])).name
+    raw_subfolder = str(image_meta.get("subfolder") or "").strip("/")
+    results_root = (ROOT / "results").resolve()
+    dest = (results_root / raw_subfolder / filename).resolve() if raw_subfolder else (results_root / filename).resolve()
+    if not dest.is_relative_to(results_root):
+        raise ValueError("远端生成文件路径无效。")
+    query = urllib.parse.urlencode({
+        "filename": filename,
+        "subfolder": raw_subfolder,
+        "type": str(image_meta.get("type") or "output"),
+    })
+    raw_bytes = _request_bytes("GET", f"/view?{query}", timeout=60)
+    if not raw_bytes or len(raw_bytes) > 64 * 1024 * 1024:
+        raise ValueError("远端生成图片读取失败或超出大小上限。")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_bytes(raw_bytes)
+    tmp.chmod(0o600)
+    tmp.replace(dest)
+    return dest
 
 
 def queue():
@@ -173,7 +233,10 @@ def build_workflow(request, ident):
         if request["image_ref"].startswith("result:"):
             imported = import_image({"path": str(path)})
             path = resolve_asset(imported["asset_ref"])
-        graph["2"]["inputs"]["image"] = path.relative_to(ROOT / "inputs").as_posix()
+        if IS_LOCAL:
+            graph["2"]["inputs"]["image"] = path.relative_to(ROOT / "inputs").as_posix()
+        else:
+            graph["2"]["inputs"]["image"] = upload_remote_input(path)
     else:
         del graph["2"]
         for key in ("image1", "target_latent", "vae"):
@@ -211,10 +274,25 @@ def refresh(record):
             if images and status.get("status_str") == "success":
                 image = images[0]
                 path = ROOT / "results" / image.get("subfolder", "") / image["filename"]
-                if not path.resolve().is_relative_to((ROOT / "results").resolve()) or not path.is_file():
+                results_root = (ROOT / "results").resolve()
+                if not path.resolve().is_relative_to(results_root):
+                    raise ValueError("生成文件不可用，请检查结果目录。")
+                if not path.is_file() and not IS_LOCAL:
+                    path = fetch_remote_output(image)
+                if not path.is_file():
                     raise ValueError("生成文件不可用，请检查结果目录。")
                 dimensions = _image_dimensions(path)
-                record.update(status="completed", output={"asset_ref": "result:" + ident, "relative_path": path.relative_to(ROOT / "results").as_posix(), "path": str(path), "width": dimensions[0], "height": dimensions[1], "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+                record.update(
+                    status="completed",
+                    output={
+                        "asset_ref": "result:" + ident,
+                        "relative_path": path.resolve().relative_to(results_root).as_posix(),
+                        "path": str(path),
+                        "width": dimensions[0],
+                        "height": dimensions[1],
+                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    },
+                )
             else:
                 interrupted = any(event[0] == "execution_interrupted" for event in status.get("messages", []))
                 record.update(status="cancelled" if interrupted else "failed", message="任务已取消。" if interrupted else "生成失败，请检查 ComfyUI 日志。")
@@ -243,7 +321,9 @@ def submit(data):
             raise ValueError("这个任务编号已经用于另一组参数，请新建任务。")
         return refresh(record)
     if not service_status()["ready"]:
-        raise ValueError("本机推理服务尚未启动，请点击「启动推理服务」。")
+        if IS_LOCAL:
+            raise ValueError("本机推理服务尚未启动，请点击「启动推理服务」。")
+        raise ValueError(f"远端推理节点（{COMFY}）尚未就绪，请确认目标节点 ComfyUI 已启动并可达。")
     graph = build_workflow(request, ident)
     record = {"task_id": ident, "status": "submitting", "request": request, "created_at": time.time()}
     save(record)
@@ -281,6 +361,10 @@ def cancel(data):
 def control(action):
     status = service_status()
     if action == "start":
+        if not IS_LOCAL:
+            if status["ready"]:
+                return {"status": "ready", "remote": True}
+            raise ValueError(f"当前已配置远端推理节点（{COMFY}），无法从本机拉起进程；请确认远端节点已启动。")
         if not status["ready"]:
             with (ROOT / "runtime/agent-app-start.log").open("a") as log:
                 subprocess.Popen([str(PYTHON), str(CODE_ROOT / "scripts/manage.py"), "start", "--no-browser"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -293,6 +377,8 @@ def control(action):
         api("POST", "/free", json={"unload_models": True, "free_memory": True})
         return {"status": "release_requested", "message": "已请求卸载模型；下次生成会重新加载。"}
     if action == "stop":
+        if not IS_LOCAL:
+            raise ValueError("当前连接的是远端推理节点，禁止从客户端远程停机；如需释放显存可使用「释放模型内存」。")
         api("POST", "/qwen-workbench/stop", json={})
         return {"status": "stopping"}
     raise ValueError("未知服务操作。")
@@ -305,7 +391,13 @@ def execute(data):
     with (STATE / "owner.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if operation == "status":
-            return {"service": service_status(), "workspace": str(ROOT), "model": PROFILE["display_name"], "advanced_url": COMFY}
+            return {
+                "service": service_status(),
+                "workspace": str(ROOT),
+                "model": PROFILE["display_name"],
+                "advanced_url": COMFY,
+                "remote": not IS_LOCAL,
+            }
         if operation == "import":
             return import_image(data)
         if operation == "submit":
@@ -346,6 +438,6 @@ if __name__ == "__main__":
         result = execute(json.loads(raw))
         print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
     except Exception as error:
-        message = str(error) if isinstance(error, (ValueError, FileNotFoundError, RuntimeError)) else "操作未完成，请检查本机服务与输入。"
+        message = str(error) if isinstance(error, (ValueError, FileNotFoundError, RuntimeError)) else "操作未完成，请检查推理服务与输入。"
         print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
         sys.exit(1)
