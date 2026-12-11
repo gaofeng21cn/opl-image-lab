@@ -51,7 +51,31 @@ from image_io import MAX_BYTES, download_public_image, normalize_image  # noqa: 
 STATE = ROOT / "runtime/agent-app"
 COMFY = COMFY_URL
 IS_LOCAL = COMFY_IS_LOCAL
+TERMINAL = {"completed", "failed", "cancelled"}
 ACTIVE = {"submitting", "queued", "running", "unknown", "cancel_requested"}
+ALLOWED_TASK_TRANSITIONS = {
+    "submitting": {"submitting", "queued", "running", "completed", "failed", "cancelled", "cancel_requested", "unknown"},
+    "queued": {"queued", "running", "completed", "failed", "cancelled", "cancel_requested", "unknown"},
+    "running": {"running", "completed", "failed", "cancelled", "cancel_requested", "unknown"},
+    "cancel_requested": {"cancel_requested", "running", "completed", "failed", "cancelled"},
+    "unknown": {"unknown", "queued", "running", "completed", "failed", "cancelled", "cancel_requested"},
+    "completed": set(),
+    "failed": set(),
+    "cancelled": set(),
+}
+
+
+def _transition(record: dict, target: str, **fields) -> dict:
+    current = record.get("status")
+    if current in TERMINAL:
+        return record
+    allowed = ALLOWED_TASK_TRANSITIONS.get(current, set())
+    if target != current and target not in allowed:
+        raise RuntimeError(f"非法任务状态转移：{current} -> {target}")
+    record["status"] = target
+    if fields:
+        record.update(fields)
+    return record
 
 
 def task_id(value):
@@ -66,7 +90,8 @@ def record_path(value):
 
 def save(record):
     path = record_path(record["task_id"])
-    temporary = path.with_suffix(".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     temporary.write_text(json.dumps(record, ensure_ascii=False))
     temporary.chmod(0o600)
     temporary.replace(path)
@@ -216,8 +241,10 @@ def import_image(data):
     path = ROOT / "inputs/agent-app" / (digest + ".png")
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        path.write_bytes(normalized)
-        path.chmod(0o600)
+        tmp = path.with_name(f".{digest}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_bytes(normalized)
+        tmp.chmod(0o600)
+        tmp.replace(path)
     return describe_asset("input:" + digest)
 
 
@@ -262,7 +289,7 @@ def canonical_request(data):
 
 
 def refresh(record):
-    if record["status"] in {"completed", "failed", "cancelled"}:
+    if record["status"] in TERMINAL:
         return record
     ident = record["task_id"]
     try:
@@ -272,38 +299,50 @@ def refresh(record):
             images = [image for node in outputs.values() for image in node.get("images", []) if image.get("type") == "output"]
             status = history.get("status", {})
             if images and status.get("status_str") == "success":
-                image = images[0]
-                path = ROOT / "results" / image.get("subfolder", "") / image["filename"]
-                results_root = (ROOT / "results").resolve()
-                if not path.resolve().is_relative_to(results_root):
-                    raise ValueError("生成文件不可用，请检查结果目录。")
-                if not path.is_file() and not IS_LOCAL:
-                    path = fetch_remote_output(image)
-                if not path.is_file():
-                    raise ValueError("生成文件不可用，请检查结果目录。")
-                dimensions = _image_dimensions(path)
-                record.update(
-                    status="completed",
-                    output={
-                        "asset_ref": "result:" + ident,
-                        "relative_path": path.resolve().relative_to(results_root).as_posix(),
-                        "path": str(path),
-                        "width": dimensions[0],
-                        "height": dimensions[1],
-                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                    },
-                )
+                try:
+                    image = images[0]
+                    path = ROOT / "results" / image.get("subfolder", "") / image["filename"]
+                    results_root = (ROOT / "results").resolve()
+                    if not path.resolve().is_relative_to(results_root):
+                        raise ValueError("生成文件不可用，请检查结果目录。")
+                    if not path.is_file() and not IS_LOCAL:
+                        path = fetch_remote_output(image)
+                    if not path.is_file():
+                        raise ValueError("生成文件不可用，请检查结果目录。")
+                    dimensions = _image_dimensions(path)
+                    _transition(
+                        record,
+                        "completed",
+                        output={
+                            "asset_ref": "result:" + ident,
+                            "relative_path": path.resolve().relative_to(results_root).as_posix(),
+                            "path": str(path),
+                            "width": dimensions[0],
+                            "height": dimensions[1],
+                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                        },
+                    )
+                    record.pop("message", None)
+                except (ValueError, RuntimeError) as error:
+                    _transition(record, "failed", message=str(error))
             else:
                 interrupted = any(event[0] == "execution_interrupted" for event in status.get("messages", []))
-                record.update(status="cancelled" if interrupted else "failed", message="任务已取消。" if interrupted else "生成失败，请检查 ComfyUI 日志。")
+                _transition(
+                    record,
+                    "cancelled" if interrupted else "failed",
+                    message="任务已取消。" if interrupted else "生成失败，请检查 ComfyUI 日志。",
+                )
         else:
             data = queue()
             if any(item[1] == ident for item in data.get("queue_running", [])):
-                record["status"] = "running"
+                if record["status"] != "cancel_requested":
+                    _transition(record, "running")
             elif any(item[1] == ident for item in data.get("queue_pending", [])):
-                record["status"] = "queued"
+                _transition(record, "queued")
+            elif record["status"] == "cancel_requested":
+                _transition(record, "cancelled", message="任务已结束并确认取消。")
             else:
-                record.update(status="unknown", message="后台未找到此任务；保留原编号，未重复提交。")
+                _transition(record, "unknown", message="后台未找到此任务；保留原编号，未重复提交。")
     except _HTTP_TRANSPORT_ERRORS:
         record["backend_offline"] = True
         return record
@@ -330,14 +369,18 @@ def submit(data):
     try:
         result = api("POST", "/prompt", json={"prompt_id": ident, "client_id": "opl-image-" + ident, "prompt": graph})
         if result.get("prompt_id") != ident:
-            record.update(status="unknown", message="后台返回的任务编号不一致，请核对原任务。")
+            _transition(record, "unknown", message="后台返回的任务编号不一致，请核对原任务。")
         else:
-            record["status"] = "queued"
+            _transition(record, "queued")
     except _HTTP_STATUS_ERRORS as error:
         status_code = getattr(getattr(error, "response", None), "status_code", None) or getattr(error, "code", 500)
-        record.update(status="failed" if status_code < 500 else "unknown", message="后台拒绝此工作流。" if status_code < 500 else "提交结果待核对，未重复发送。")
+        _transition(
+            record,
+            "failed" if status_code < 500 else "unknown",
+            message="后台拒绝此工作流。" if status_code < 500 else "提交结果待核对，未重复发送。",
+        )
     except _HTTP_TRANSPORT_ERRORS:
-        record.update(status="unknown", message="提交结果待核对，未重复发送。")
+        _transition(record, "unknown", message="提交结果待核对，未重复发送。")
     save(record)
     return record
 
@@ -346,14 +389,16 @@ def cancel(data):
     record = refresh(load(data["task_id"]))
     if record["status"] not in ACTIVE:
         return record
-    data = queue()
+    q = queue()
     ident = record["task_id"]
-    if any(item[1] == ident for item in data.get("queue_pending", [])):
+    if any(item[1] == ident for item in q.get("queue_pending", [])):
         api("POST", "/queue", json={"delete": [ident]})
-        record.update(status="cancelled", message="已移除选中排队任务。")
-    elif any(item[1] == ident for item in data.get("queue_running", [])):
+        _transition(record, "cancelled", message="已移除选中排队任务。")
+    elif any(item[1] == ident for item in q.get("queue_running", [])):
         api("POST", "/interrupt", json={"prompt_id": ident})
-        record.update(status="cancel_requested", message="已请求取消选中任务。")
+        _transition(record, "cancel_requested", message="已请求取消选中任务。")
+    else:
+        _transition(record, "cancelled", message="后台队列无此运行任务，已标记为取消。")
     save(record)
     return record
 
@@ -388,45 +433,41 @@ def execute(data):
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / "tasks").mkdir(exist_ok=True)
     operation = data.get("operation")
+    if operation == "status":
+        return {
+            "service": service_status(),
+            "workspace": str(ROOT),
+            "model": PROFILE["display_name"],
+            "advanced_url": COMFY,
+            "remote": not IS_LOCAL,
+        }
+    if operation == "import":
+        return import_image(data)
+    if operation == "list":
+        paths = sorted((STATE / "tasks").glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]
+        return {"tasks": [json.loads(path.read_text()) for path in paths]}
+    if operation == "asset":
+        reference = data["asset_ref"]
+        path = resolve_asset(reference)
+        if data.get("download") or Image is None:
+            if path.stat().st_size > 64 * 1024 * 1024:
+                raise ValueError("文件过大，请从结果目录读取。")
+            return {**describe_asset(reference), "data_uri": "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()}
+        with Image.open(path) as image:
+            image.thumbnail((1024, 1024))
+            preview = io.BytesIO()
+            image.convert("RGB").save(preview, format="JPEG", quality=84)
+        return {**describe_asset(reference), "data_uri": "data:image/jpeg;base64," + base64.b64encode(preview.getvalue()).decode()}
     with (STATE / "owner.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if operation == "status":
-            return {
-                "service": service_status(),
-                "workspace": str(ROOT),
-                "model": PROFILE["display_name"],
-                "advanced_url": COMFY,
-                "remote": not IS_LOCAL,
-            }
-        if operation == "import":
-            return import_image(data)
         if operation == "submit":
             return submit(data)
         if operation == "get":
             return refresh(load(data["task_id"]))
-        if operation == "list":
-            paths = sorted((STATE / "tasks").glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]
-            return {"tasks": [json.loads(path.read_text()) for path in paths]}
         if operation == "cancel":
             return cancel(data)
         if operation == "control":
             return control(data["action"])
-        if operation == "asset":
-            reference = data["asset_ref"]
-            path = resolve_asset(reference)
-            if data.get("download"):
-                if path.stat().st_size > 64 * 1024 * 1024:
-                    raise ValueError("文件过大，请从结果目录读取。")
-                return {**describe_asset(reference), "data_uri": "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()}
-            if Image is None:
-                if path.stat().st_size > 64 * 1024 * 1024:
-                    raise ValueError("文件过大，请从结果目录读取。")
-                return {**describe_asset(reference), "data_uri": "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode()}
-            with Image.open(path) as image:
-                image.thumbnail((1024, 1024))
-                preview = io.BytesIO()
-                image.convert("RGB").save(preview, format="JPEG", quality=84)
-            return {**describe_asset(reference), "data_uri": "data:image/jpeg;base64," + base64.b64encode(preview.getvalue()).decode()}
         raise ValueError("未知图片操作。")
 
 

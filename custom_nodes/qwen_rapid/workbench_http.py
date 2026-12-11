@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import os
 import sys
+import time
 
 from aiohttp import web
 import httpx
@@ -16,7 +17,12 @@ CODE_ROOT = Path(os.environ.get("OPL_IMAGE_CODE_ROOT") or Path(__file__).resolve
 sys.path.insert(0, str(CODE_ROOT / "scripts"))
 from settings import WORKSPACE as ROOT, PYTHON, COMFY_URL
 MAX_BYTES = 25 * 1024 * 1024
-stopping = False
+STOP_WINDOW_SECONDS = 15.0
+stopping_until = 0.0
+
+
+def is_stopping() -> bool:
+    return time.monotonic() < stopping_until
 
 
 def check_request(request):
@@ -34,7 +40,7 @@ def queue_busy():
 
 @web.middleware
 async def shutdown_guard(request, handler):
-    if stopping and request.method == "POST" and request.path in {"/prompt", "/api/prompt"}:
+    if is_stopping() and request.method == "POST" and request.path in {"/prompt", "/api/prompt"}:
         return web.json_response({"error": "服务正在停止，请重新启动后再生成。"}, status=503)
     return await handler(request)
 
@@ -69,12 +75,12 @@ async def release_memory(request):
 
 @PromptServer.instance.routes.post("/qwen-workbench/stop")
 async def stop_service(request):
-    global stopping
+    global stopping_until
     check_request(request)
     if queue_busy():
         return web.json_response({"error": "还有正在运行或排队的任务，请完成或取消后再停止服务。"}, status=409)
-    if not stopping:
-        stopping = True
+    if not is_stopping():
+        stopping_until = time.monotonic() + STOP_WINDOW_SECONDS
         def stop():
             with (ROOT / "runtime/control.log").open("a") as log:
                 subprocess.Popen([str(PYTHON), str(CODE_ROOT / "scripts/manage.py"), "stop"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)

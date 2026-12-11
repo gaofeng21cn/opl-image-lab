@@ -113,11 +113,29 @@ async function history() {
   if (!data.tasks.length) $('history-list').textContent = '还没有生成任务。';
 }
 
+let stopConfirmTimer = null;
+function clearStopConfirm() {
+  if (stopConfirmTimer) { clearTimeout(stopConfirmTimer); stopConfirmTimer = null; }
+  delete $('stop').dataset.confirm;
+  $('stop').textContent = '停止推理服务';
+}
 bind('start', async () => { await call('image_control', { action: 'start' }); $('service').textContent = '推理服务正在启动…'; });
 bind('release', async () => { const result = await call('image_control', { action: 'release' }); notice(result.message || '模型未加载。'); await status(); });
 bind('stop', async () => {
-  if ($('stop').dataset.confirm !== 'true') { $('stop').dataset.confirm = 'true'; $('stop').textContent = '确认停止所有页面'; return; }
-  await call('image_control', { action: 'stop' }); delete $('stop').dataset.confirm; $('stop').textContent = '停止推理服务'; state.ready = false; $('service').textContent = '推理服务正在停止…';
+  if ($('stop').dataset.confirm !== 'true') {
+    $('stop').dataset.confirm = 'true';
+    $('stop').textContent = '确认停止所有页面';
+    if (stopConfirmTimer) clearTimeout(stopConfirmTimer);
+    stopConfirmTimer = setTimeout(clearStopConfirm, 8000);
+    return;
+  }
+  try {
+    await call('image_control', { action: 'stop' });
+    state.ready = false;
+    $('service').textContent = '推理服务正在停止…';
+  } finally {
+    clearStopConfirm();
+  }
 });
 bind('advanced', () => state.advancedUrl && app.openLink({ url: state.advancedUrl }));
 bind('cancel', async () => { const ident = state.task.task_id; const task = await call('image_cancel_task', { task_id: ident }); if (state.task?.task_id === ident) state.task = task; await context(); });

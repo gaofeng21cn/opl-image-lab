@@ -144,6 +144,8 @@ class OwnerContract(unittest.TestCase):
         self.assertEqual(self.calls[-1], ("/queue", {"delete": [request["task_id"]]}))
 
     def test_output_readback_and_edit_reuse(self):
+        if Image is None:
+            self.skipTest("Pillow required for image fixture")
         request = self.request()
         self.execute("submit", **request)
         path = self.root / "results/agent-app/result.png"
@@ -209,6 +211,37 @@ class OwnerContract(unittest.TestCase):
             self.execute("import", url="http://127.0.0.1/secret")
         with self.assertRaises(ValueError):
             self.execute("get", task_id=str(uuid.uuid4()))
+
+    def test_unknown_and_missing_output_tasks_converge_to_terminal_states(self):
+        # 1. Task in unknown state (absent from queue and history) can be cancelled cleanly
+        req_unknown = self.request()
+        self.execute("submit", **req_unknown)
+        self.pending.clear()
+        self.assertEqual(self.execute("get", task_id=req_unknown["task_id"])["status"], "unknown")
+        cancelled = self.execute("cancel", task_id=req_unknown["task_id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+
+        # 2. Task in cancel_requested that exits queue_running without history converges to cancelled
+        req_cancel = self.request()
+        self.execute("submit", **req_cancel)
+        self.running = list(self.pending)
+        self.pending.clear()
+        self.assertEqual(self.execute("cancel", task_id=req_cancel["task_id"])["status"], "cancel_requested")
+        self.running.clear()
+        self.assertEqual(self.execute("get", task_id=req_cancel["task_id"])["status"], "cancelled")
+
+        # 3. History reporting success with missing output file converges to failed instead of crashing
+        req_missing = self.request()
+        self.execute("submit", **req_missing)
+        self.pending.clear()
+        self.history = {
+            req_missing["task_id"]: {
+                "status": {"status_str": "success"},
+                "outputs": {"8": {"images": [{"type": "output", "filename": "missing.png", "subfolder": "agent-app"}]}},
+            }
+        }
+        failed = self.execute("get", task_id=req_missing["task_id"])
+        self.assertEqual(failed["status"], "failed")
 
 
 if __name__ == "__main__":
