@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -29,6 +30,9 @@ except ModuleNotFoundError:
 
 _HTTP_STATUS_ERRORS = (httpx.HTTPStatusError, urllib.error.HTTPError) if httpx is not None else (urllib.error.HTTPError,)
 _HTTP_TRANSPORT_ERRORS = (httpx.HTTPError, OSError, urllib.error.URLError) if httpx is not None else (OSError, urllib.error.URLError)
+
+TRANSPARENT_PROMPT_SUFFIX = " On a fully transparent background, isolated subject, output as RGBA PNG with clean alpha transparency."
+MAX_CANVAS_PIXELS = 2048 * 2048
 
 
 def _image_dimensions(path: Path) -> tuple[int, int]:
@@ -76,6 +80,23 @@ def _transition(record: dict, target: str, **fields) -> dict:
     if fields:
         record.update(fields)
     return record
+
+
+def _profiles_summary() -> dict:
+    out = {}
+    for pid, meta in PROFILE.get("profiles", {}).items():
+        out[pid] = {
+            "id": pid,
+            "display_name": meta["display_name"],
+            "license": meta.get("license", ""),
+            "default_width": meta.get("default_width", 1024),
+            "default_height": meta.get("default_height", 1024),
+            "default_steps": meta.get("default_steps", 8),
+            "default_cfg": meta.get("default_cfg", 1.0),
+            "max_refs": meta.get("max_refs", 4),
+            "supports_transparent": bool(meta.get("supports_transparent", False)),
+        }
+    return out
 
 
 def task_id(value):
@@ -248,44 +269,162 @@ def import_image(data):
     return describe_asset("input:" + digest)
 
 
+def _stage_input_ref(ref: str) -> str:
+    path = resolve_asset(ref)
+    if ref.startswith("result:"):
+        imported = import_image({"path": str(path)})
+        path = resolve_asset(imported["asset_ref"])
+    if IS_LOCAL:
+        return path.relative_to(ROOT / "inputs").as_posix()
+    return upload_remote_input(path)
+
+
+def _load_workflow(filename: str) -> dict:
+    return copy.deepcopy(json.loads((CODE_ROOT / "workflows" / filename).read_text()))
+
+
+def _prompt_with_transparency(prompt: str, transparent: bool) -> str:
+    if not transparent:
+        return prompt
+    lower = prompt.lower()
+    if any(token in lower for token in ("transparent", "rgba", "alpha")) or "透明" in prompt:
+        return prompt
+    return prompt + TRANSPARENT_PROMPT_SUFFIX
+
+
 def build_workflow(request, ident):
-    graph = copy.deepcopy(json.loads((CODE_ROOT / "workflows/edit-api.json").read_text()))
-    graph["3"]["inputs"]["prompt"] = request["prompt"]
-    graph["5"]["inputs"].update(width=request["width"], height=request["height"])
-    graph["6"]["inputs"].update(seed=request["seed"], steps=request["steps"])
-    graph["8"]["inputs"]["filename_prefix"] = "agent-app/" + ident
-    if request.get("image_ref"):
-        path = resolve_asset(request["image_ref"])
-        # Result reuse is normalized through the same importer and never overwrites it.
-        if request["image_ref"].startswith("result:"):
-            imported = import_image({"path": str(path)})
-            path = resolve_asset(imported["asset_ref"])
-        if IS_LOCAL:
-            graph["2"]["inputs"]["image"] = path.relative_to(ROOT / "inputs").as_posix()
+    profile_id = request["profile"]
+    refs = list(request.get("image_refs") or ([request["image_ref"]] if request.get("image_ref") else []))
+    staged_refs = [_stage_input_ref(ref) for ref in refs]
+    prefix = "agent-app/" + ident
+
+    if profile_id == "qwen21_turbo":
+        graph = _load_workflow("qwen21-turbo-api.json")
+        graph["3"]["inputs"]["prompt"] = _prompt_with_transparency(request["prompt"], bool(request.get("transparent")))
+        graph["5"]["inputs"].update(width=request["width"], height=request["height"])
+        graph["14"]["inputs"]["cfg"] = request["cfg"]
+        graph["17"]["inputs"]["noise_seed"] = request["seed"]
+        graph["8"]["inputs"]["filename_prefix"] = prefix
+
+        model_ref = ["12", 0]
+        if request.get("shift") is not None:
+            graph["18"] = {
+                "class_type": "ModelSamplingAuraFlow",
+                "inputs": {"model": ["12", 0], "shift": request["shift"]},
+            }
+            model_ref = ["18", 0]
+        graph["14"]["inputs"]["model"] = model_ref
+
+        if request["steps"] != 8:
+            graph["16"] = {
+                "class_type": "BasicScheduler",
+                "inputs": {"model": model_ref, "scheduler": "simple", "steps": request["steps"], "denoise": 1.0},
+            }
+
+        if staged_refs:
+            res = max(32, round(math.sqrt(request["width"] * request["height"]) / 32) * 32)
+            graph["3"]["inputs"]["resolution"] = res
+            for idx, image_name in enumerate(staged_refs, start=1):
+                node_id = str(20 + idx)
+                graph[node_id] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+                graph["3"]["inputs"][f"images.image_{idx}"] = [node_id, 0]
+            # Use TextEncodeQwenImage21's reference-aligned latent output to prevent edit drift.
+            graph["6"]["inputs"]["latent_image"] = ["3", 2]
         else:
-            graph["2"]["inputs"]["image"] = upload_remote_input(path)
-    else:
-        del graph["2"]
-        for key in ("image1", "target_latent", "vae"):
-            graph["3"]["inputs"].pop(key, None)
-    return graph
+            graph["6"]["inputs"]["latent_image"] = ["5", 0]
+        return graph
+
+    if profile_id == "qwen2512_apache":
+        if staged_refs:
+            graph = _load_workflow("qwen2511-edit-api.json")
+            graph["3"]["inputs"]["prompt"] = request["prompt"]
+            graph["4"]["inputs"]["prompt"] = ""
+            for idx, image_name in enumerate(staged_refs, start=1):
+                node_id = str(20 + idx)
+                graph[node_id] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+                graph["3"]["inputs"][f"image{idx}"] = [node_id, 0]
+                graph["4"]["inputs"][f"image{idx}"] = [node_id, 0]
+        else:
+            graph = _load_workflow("qwen2512-t2i-api.json")
+            graph["3"]["inputs"]["text"] = request["prompt"]
+        if request.get("shift") is not None:
+            graph["11"]["inputs"]["shift"] = request["shift"]
+        graph["5"]["inputs"].update(width=request["width"], height=request["height"])
+        graph["6"]["inputs"].update(seed=request["seed"], steps=request["steps"], cfg=request["cfg"])
+        graph["8"]["inputs"]["filename_prefix"] = prefix
+        return graph
+
+    raise ValueError(f"不支持的模型预设：{profile_id}")
 
 
 def canonical_request(data):
     prompt = data.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
         raise ValueError("请输入不超过 8000 字的图片描述。")
-    request = {"prompt": prompt.strip(), "image_ref": data.get("image_ref") or None}
-    for key, default, minimum, maximum in (("width", 768, 256, 1536), ("height", 768, 256, 1536), ("steps", 4, 1, 12), ("seed", 42, 0, 2**53 - 1)):
-        value = data.get(key, default)
-        if type(value) is not int or not minimum <= value <= maximum or (key in {"width", "height"} and value % 16):
-            raise ValueError("尺寸需为 256–1536 的 16 倍数；步数 1–12；种子需为非负整数。")
-        request[key] = value
-    if request["width"] * request["height"] > 1536 * 1024:
-        raise ValueError("首版最大画布为 1536×1024 像素。")
-    if request["image_ref"]:
-        resolve_asset(request["image_ref"])
-    return request
+
+    default_profile = PROFILE.get("default_profile", "qwen21_turbo")
+    profile_id = data.get("profile") or default_profile
+    profiles = PROFILE.get("profiles", {})
+    if profile_id not in profiles:
+        raise ValueError(f"不支持的模型预设：{profile_id}")
+    prof = profiles[profile_id]
+
+    raw_refs = data.get("image_refs")
+    if raw_refs is not None:
+        if not isinstance(raw_refs, list) or not all(isinstance(item, str) and item for item in raw_refs):
+            raise ValueError("image_refs 需为非空图片引用字符串数组。")
+        refs = list(dict.fromkeys(raw_refs))
+    elif data.get("image_ref"):
+        refs = [data["image_ref"]]
+    else:
+        refs = []
+
+    max_refs = int(prof.get("max_refs", 4))
+    if len(refs) > max_refs:
+        raise ValueError(f"模型预设 {profile_id} 最多支持 {max_refs} 张参考图。")
+    for ref in refs:
+        resolve_asset(ref)
+
+    transparent = bool(data.get("transparent", False))
+    if transparent and not prof.get("supports_transparent", False):
+        raise ValueError("当前模型预设不支持原生透明通道，请切换至 qwen21_turbo。")
+
+    width = data.get("width", prof.get("default_width", 1024))
+    height = data.get("height", prof.get("default_height", 1024))
+    steps = data.get("steps", prof.get("default_steps", 8))
+    cfg = data.get("cfg", prof.get("default_cfg", 1.0))
+    seed = data.get("seed", 42)
+    shift = data.get("shift")
+
+    for val, name in ((width, "宽度"), (height, "高度")):
+        if type(val) is not int or not 256 <= val <= 2048 or val % 16:
+            raise ValueError(f"{name}需为 256–2048 的 16 倍数。")
+    if width * height > MAX_CANVAS_PIXELS:
+        raise ValueError("最大画布总像素不得超过 2048×2048。")
+    if type(steps) is not int or not 1 <= steps <= 40:
+        raise ValueError("步数需为 1–40 的整数。")
+    if type(seed) is not int or not 0 <= seed <= 2**53 - 1:
+        raise ValueError("种子需为非负整数。")
+    if isinstance(cfg, bool) or not isinstance(cfg, (int, float)) or not math.isfinite(cfg) or not 0.5 <= float(cfg) <= 6.0:
+        raise ValueError("CFG 需为 0.5–6.0 之间的数值。")
+    if shift is not None:
+        if isinstance(shift, bool) or not isinstance(shift, (int, float)) or not math.isfinite(shift) or not 0.1 <= float(shift) <= 5.0:
+            raise ValueError("Shift 需为 0.1–5.0 之间的数值。")
+        shift = round(float(shift), 4)
+
+    return {
+        "profile": profile_id,
+        "prompt": prompt.strip(),
+        "image_ref": refs[0] if refs else None,
+        "image_refs": refs,
+        "transparent": transparent,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "cfg": round(float(cfg), 4),
+        "shift": shift,
+        "seed": seed,
+    }
 
 
 def refresh(record):
@@ -429,15 +568,26 @@ def control(action):
     raise ValueError("未知服务操作。")
 
 
+def _has_effective_alpha(image) -> bool:
+    if "A" not in image.getbands():
+        return False
+    extrema = image.getchannel("A").getextrema()
+    return bool(extrema and extrema[0] < 255)
+
+
 def execute(data):
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / "tasks").mkdir(exist_ok=True)
     operation = data.get("operation")
     if operation == "status":
+        default_profile = PROFILE.get("default_profile", "qwen21_turbo")
+        profiles = _profiles_summary()
         return {
             "service": service_status(),
             "workspace": str(ROOT),
-            "model": PROFILE["display_name"],
+            "model": profiles.get(default_profile, {}).get("display_name", PROFILE["display_name"]),
+            "default_profile": default_profile,
+            "profiles": profiles,
             "advanced_url": COMFY,
             "remote": not IS_LOCAL,
         }
@@ -456,8 +606,13 @@ def execute(data):
         with Image.open(path) as image:
             image.thumbnail((1024, 1024))
             preview = io.BytesIO()
-            image.convert("RGB").save(preview, format="JPEG", quality=84)
-        return {**describe_asset(reference), "data_uri": "data:image/jpeg;base64," + base64.b64encode(preview.getvalue()).decode()}
+            if _has_effective_alpha(image):
+                image.convert("RGBA").save(preview, format="PNG")
+                mime = "image/png"
+            else:
+                image.convert("RGB").save(preview, format="JPEG", quality=84)
+                mime = "image/jpeg"
+        return {**describe_asset(reference), "data_uri": f"data:{mime};base64," + base64.b64encode(preview.getvalue()).decode()}
     with (STATE / "owner.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if operation == "submit":

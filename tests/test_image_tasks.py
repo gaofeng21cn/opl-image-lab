@@ -1,4 +1,3 @@
-import copy
 import importlib.util
 import io
 import json
@@ -31,10 +30,9 @@ class OwnerContract(unittest.TestCase):
         owner.CODE_ROOT = SOURCE
         owner.STATE = self.root / "runtime/agent-app"
         owner.IS_LOCAL = True
-        (self.root / "workflows").mkdir()
-        (self.root / "workflows/edit-api.json").write_bytes((SOURCE / "workflows/edit-api.json").read_bytes())
         self.pending, self.running, self.history, self.calls = [], [], {}, []
         self.remote_files = {}
+        self.upload_counter = 0
         test = self
 
         class API(BaseHTTPRequestHandler):
@@ -70,8 +68,10 @@ class OwnerContract(unittest.TestCase):
                 raw_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 content_type = self.headers.get("Content-Type", "")
                 if self.path == "/upload/image" and content_type.startswith("multipart/form-data"):
-                    test.calls.append(("/upload/image", {"bytes": len(raw_body)}))
-                    result = {"name": "uploaded_remote.png", "subfolder": "agent-app", "type": "input"}
+                    test.upload_counter += 1
+                    name = f"uploaded_remote_{test.upload_counter}.png"
+                    test.calls.append(("/upload/image", {"bytes": len(raw_body), "name": name}))
+                    result = {"name": name, "subfolder": "agent-app", "type": "input"}
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(json.dumps(result).encode())
@@ -107,8 +107,18 @@ class OwnerContract(unittest.TestCase):
     def execute(self, operation, **data):
         return owner.execute({"operation": operation, **data})
 
-    def request(self):
-        return {"task_id": str(uuid.uuid4()), "prompt": "一只黄色陶瓷杯", "width": 768, "height": 768}
+    def request(self, **overrides):
+        base = {"task_id": str(uuid.uuid4()), "prompt": "一只黄色陶瓷杯", "width": 1024, "height": 1024}
+        base.update(overrides)
+        return base
+
+    def test_status_exposes_dual_profiles(self):
+        status = self.execute("status")
+        self.assertEqual(status["default_profile"], "qwen21_turbo")
+        self.assertIn("qwen21_turbo", status["profiles"])
+        self.assertIn("qwen2512_apache", status["profiles"])
+        self.assertTrue(status["profiles"]["qwen21_turbo"]["supports_transparent"])
+        self.assertFalse(status["profiles"]["qwen2512_apache"]["supports_transparent"])
 
     def test_same_identity_does_not_generate_twice_and_changed_input_rejected(self):
         request = self.request()
@@ -143,14 +153,69 @@ class OwnerContract(unittest.TestCase):
         self.execute("cancel", task_id=request["task_id"])
         self.assertEqual(self.calls[-1], ("/queue", {"delete": [request["task_id"]]}))
 
-    def test_output_readback_and_edit_reuse(self):
+    def test_qwen21_turbo_2k_transparent_and_custom_steps_shift(self):
+        req = self.request(width=2048, height=1152, transparent=True, steps=12, cfg=1.5, shift=2.2)
+        self.execute("submit", **req)
+        graph = self.calls[-1][1]["prompt"]
+        self.assertEqual(graph["1"]["inputs"]["unet_name"], "qwen_image_2.1_turbo_int8_convrot.safetensors")
+        self.assertEqual(graph["3"]["class_type"], "TextEncodeQwenImage21")
+        self.assertIn("transparent", graph["3"]["inputs"]["prompt"].lower())
+        self.assertEqual(graph["5"]["inputs"]["width"], 2048)
+        self.assertEqual(graph["5"]["inputs"]["height"], 1152)
+        self.assertEqual(graph["16"]["class_type"], "BasicScheduler")
+        self.assertEqual(graph["16"]["inputs"]["steps"], 12)
+        self.assertEqual(graph["18"]["class_type"], "ModelSamplingAuraFlow")
+        self.assertEqual(graph["18"]["inputs"]["shift"], 2.2)
+        self.assertEqual(graph["14"]["inputs"]["model"], ["18", 0])
+        self.assertEqual(graph["14"]["inputs"]["cfg"], 1.5)
+
+    def test_qwen2512_apache_routes_t2i_and_edit_and_rejects_transparent(self):
         if Image is None:
             self.skipTest("Pillow required for image fixture")
+        with self.assertRaises(ValueError):
+            self.execute("submit", **self.request(profile="qwen2512_apache", transparent=True))
+
+        # No ref -> Qwen-Image-2512 T2I
+        t2i = self.request(profile="qwen2512_apache", prompt="阳光下的红砖图书馆")
+        self.execute("submit", **t2i)
+        g_t2i = self.calls[-1][1]["prompt"]
+        self.assertEqual(g_t2i["1"]["inputs"]["unet_name"], "qwen_image_2512_fp8_e4m3fn.safetensors")
+        self.assertEqual(g_t2i["10"]["inputs"]["lora_name"], "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors")
+        self.assertEqual(g_t2i["3"]["class_type"], "CLIPTextEncode")
+
+        # With ref -> Qwen-Image-Edit-2511
+        src = self.root / "src.png"
+        Image.new("RGB", (512, 512), "teal").save(src)
+        ref = self.execute("import", path=str(src))["asset_ref"]
+        edit = self.request(profile="qwen2512_apache", prompt="改成黄昏氛围", image_refs=[ref])
+        self.execute("submit", **edit)
+        g_edit = self.calls[-1][1]["prompt"]
+        self.assertEqual(g_edit["1"]["inputs"]["unet_name"], "qwen_image_edit_2511_fp8mixed.safetensors")
+        self.assertEqual(g_edit["10"]["inputs"]["lora_name"], "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors")
+        self.assertEqual(g_edit["3"]["class_type"], "TextEncodeQwenImageEditPlus")
+        self.assertEqual(g_edit["3"]["inputs"]["image1"], ["21", 0])
+        self.assertEqual(g_edit["4"]["inputs"]["image1"], ["21", 0])
+
+    def test_output_readback_alpha_preservation_and_edit_reuse(self):
+        if Image is None:
+            self.skipTest("Pillow required for image fixture")
+        # Import RGBA image and verify alpha is preserved
+        rgba_src = self.root / "rgba_src.png"
+        img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        img.paste((255, 100, 50, 255), (64, 64, 192, 192))
+        img.save(rgba_src)
+        imported = self.execute("import", path=str(rgba_src))
+        with Image.open(imported["path"]) as loaded:
+            self.assertEqual(loaded.mode, "RGBA")
+            self.assertEqual(loaded.getchannel("A").getextrema(), (0, 255))
+        preview = self.execute("asset", asset_ref=imported["asset_ref"])
+        self.assertTrue(preview["data_uri"].startswith("data:image/png;base64,"))
+
         request = self.request()
         self.execute("submit", **request)
         path = self.root / "results/agent-app/result.png"
         path.parent.mkdir(parents=True)
-        Image.new("RGB", (768, 768), "yellow").save(path)
+        Image.new("RGB", (1024, 1024), "yellow").save(path)
         self.history = {
             request["task_id"]: {
                 "status": {"status_str": "success"},
@@ -159,15 +224,16 @@ class OwnerContract(unittest.TestCase):
         }
         done = self.execute("get", task_id=request["task_id"])
         self.assertEqual(done["status"], "completed")
-        next_request = self.request()
-        next_request["image_ref"] = done["output"]["asset_ref"]
+        next_request = self.request(image_ref=done["output"]["asset_ref"])
         self.execute("submit", **next_request)
         graph = self.calls[-1][1]["prompt"]
-        self.assertTrue(graph["2"]["inputs"]["image"].startswith("agent-app/"))
+        self.assertEqual(graph["3"]["inputs"]["images.image_1"], ["21", 0])
+        self.assertEqual(graph["6"]["inputs"]["latent_image"], ["3", 2])
+        self.assertTrue(graph["21"]["inputs"]["image"].startswith("agent-app/"))
         self.assertEqual(len(self.execute("list")["tasks"]), 2)
         self.assertTrue(self.execute("asset", asset_ref=done["output"]["asset_ref"])["data_uri"].startswith("data:image/jpeg"))
 
-    def test_remote_comfy_node_uploads_input_fetches_output_and_guards_lifecycle(self):
+    def test_remote_comfy_node_uploads_multiple_refs_and_fetches_output(self):
         if Image is None:
             self.skipTest("Pillow required for image fixture")
         owner.IS_LOCAL = False
@@ -178,19 +244,24 @@ class OwnerContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.execute("control", action="stop")
 
-        source_png = self.root / "source.png"
-        Image.new("RGB", (512, 512), "teal").save(source_png)
-        imported = self.execute("import", path=str(source_png))
+        refs = []
+        for idx, color in enumerate(("teal", "orange")):
+            p = self.root / f"source_{idx}.png"
+            Image.new("RGB", (512, 512), color).save(p)
+            refs.append(self.execute("import", path=str(p))["asset_ref"])
 
-        request = self.request()
-        request["image_ref"] = imported["asset_ref"]
+        request = self.request(image_refs=refs, prompt="把 <image2> 的主体放到 <image1> 里")
         self.execute("submit", **request)
-        self.assertTrue(any(route == "/upload/image" for route, _ in self.calls))
+        upload_calls = [c for c in self.calls if c[0] == "/upload/image"]
+        self.assertEqual(len(upload_calls), 2)
         prompt_call = [payload for route, payload in self.calls if route == "/prompt"][-1]
-        self.assertEqual(prompt_call["prompt"]["2"]["inputs"]["image"], "agent-app/uploaded_remote.png")
+        self.assertEqual(prompt_call["prompt"]["21"]["inputs"]["image"], "agent-app/uploaded_remote_1.png")
+        self.assertEqual(prompt_call["prompt"]["22"]["inputs"]["image"], "agent-app/uploaded_remote_2.png")
+        self.assertEqual(prompt_call["prompt"]["3"]["inputs"]["images.image_1"], ["21", 0])
+        self.assertEqual(prompt_call["prompt"]["3"]["inputs"]["images.image_2"], ["22", 0])
 
         buf = io.BytesIO()
-        Image.new("RGB", (768, 768), "coral").save(buf, format="PNG")
+        Image.new("RGBA", (1024, 1024), (200, 80, 60, 128)).save(buf, format="PNG")
         self.remote_files[("agent-app", "remote_out.png")] = buf.getvalue()
         self.history = {
             request["task_id"]: {
@@ -213,7 +284,6 @@ class OwnerContract(unittest.TestCase):
             self.execute("get", task_id=str(uuid.uuid4()))
 
     def test_unknown_and_missing_output_tasks_converge_to_terminal_states(self):
-        # 1. Task in unknown state (absent from queue and history) can be cancelled cleanly
         req_unknown = self.request()
         self.execute("submit", **req_unknown)
         self.pending.clear()
@@ -221,7 +291,6 @@ class OwnerContract(unittest.TestCase):
         cancelled = self.execute("cancel", task_id=req_unknown["task_id"])
         self.assertEqual(cancelled["status"], "cancelled")
 
-        # 2. Task in cancel_requested that exits queue_running without history converges to cancelled
         req_cancel = self.request()
         self.execute("submit", **req_cancel)
         self.running = list(self.pending)
@@ -230,7 +299,6 @@ class OwnerContract(unittest.TestCase):
         self.running.clear()
         self.assertEqual(self.execute("get", task_id=req_cancel["task_id"])["status"], "cancelled")
 
-        # 3. History reporting success with missing output file converges to failed instead of crashing
         req_missing = self.request()
         self.execute("submit", **req_missing)
         self.pending.clear()

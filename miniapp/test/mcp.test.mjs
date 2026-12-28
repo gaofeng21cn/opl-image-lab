@@ -53,6 +53,9 @@ test('installed payload exposes standard UI and the same local owner to a no-UI 
     assert.ok(resource.contents[0].text.includes('data-opl-family="opl-apps"'));
     const result = await client.callTool({ name: 'open_image_workbench', arguments: {} });
     assert.ok(!result.isError); assert.equal(typeof result.structuredContent.service.ready, 'boolean');
+    assert.equal(result.structuredContent.default_profile, 'qwen21_turbo');
+    assert.ok(result.structuredContent.profiles.qwen21_turbo);
+    assert.ok(result.structuredContent.profiles.qwen2512_apache);
     assert.equal(result.structuredContent.workspace, await realpath(workspace));
     const invalid = await client.callTool({ name: 'image_get_task', arguments: { task_id: crypto.randomUUID() } });
     assert.equal(invalid.isError, true);

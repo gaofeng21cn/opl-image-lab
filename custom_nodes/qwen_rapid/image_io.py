@@ -77,7 +77,9 @@ def normalize_image(data):
     with Image.open(io.BytesIO(data)) as image:
         if image.width * image.height > 40_000_000:
             raise ValueError("图片超过 4000 万像素。")
-        image = ImageOps.exif_transpose(image).convert("RGB")
+        image = ImageOps.exif_transpose(image)
+        has_alpha = "A" in image.getbands() or image.mode in {"RGBA", "LA", "PA"} or "transparency" in image.info
+        image = image.convert("RGBA" if has_alpha else "RGB")
         out = io.BytesIO()
         image.save(out, format="PNG")
         return out.getvalue()

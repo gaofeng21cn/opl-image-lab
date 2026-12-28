@@ -17,7 +17,15 @@ ROOT = WORKSPACE
 RUNTIME = ROOT / "runtime"
 COMFY = COMFY_SOURCE
 STATE = RUNTIME / "services.json"
-DEFAULT_ARGS = ["--bf16-unet", "--bf16-text-enc", "--fp32-vae", "--reserve-vram", "24"] if sys.platform == "darwin" else []
+def _default_comfy_args() -> list[str]:
+    if sys.platform != "darwin":
+        return []
+    total_gb = psutil.virtual_memory().total / (1024**3)
+    reserve = 16 if total_gb >= 96 else (8 if total_gb >= 48 else 4)
+    return ["--bf16-unet", "--bf16-text-enc", "--fp32-vae", "--reserve-vram", str(reserve)]
+
+
+DEFAULT_ARGS = _default_comfy_args()
 EXTRA_ARGS = SETTINGS.get("comfy_args", DEFAULT_ARGS)
 if not isinstance(EXTRA_ARGS, list) or not all(isinstance(x, str) for x in EXTRA_ARGS):
     raise ValueError("comfy_args must be a list of strings.")
