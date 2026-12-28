@@ -80,8 +80,8 @@ function result(value) {
 }
 const id = z.string().uuid();
 export function createServer() {
-  const server = new McpServer({ name: 'opl-image', version: '0.1.2' }, {
-    instructions: '本机 Qwen 图片生成与编辑。open_image_workbench 打开标准图片 MiniApp。生成前查询服务状态；image_control start 只启动本机服务。使用 image_import 登记图片后将 asset_ref 交给 image_generate。每次新任务使用新 UUID；未知结果使用同一 task_id 查询，禁止自动重发。仅取消指定任务。释放内存/停止服务影响所有页面，忙时拒绝。照片与指令在本机处理。',
+  const server = new McpServer({ name: 'opl-image', version: '0.2.0' }, {
+    instructions: 'Qwen-Image 2.1 Turbo（默认，2K / 多参考图 / 原生 RGBA 透明底）与 Qwen-Image 2512 + Edit-2511（Apache-2.0 商用）生成与编辑。open_image_workbench 打开标准图片 MiniApp。生成前查询 image_status 确认就绪与可用预设；image_control start 仅启动本机服务。使用 image_import 登记参考图后将 asset_ref 传入 image_ref（单图）或 image_refs（1–4 张多图）。每次新任务使用新 UUID；未知结果使用同一 task_id 查询，禁止自动重发。仅取消指定任务。释放内存/停止服务影响所有共用后台的页面，忙时拒绝。',
   });
   registerAppResource(server, 'image-workbench', uri, {}, async () => ({ contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: await readFile(new URL('./index.html', import.meta.url), 'utf8'), _meta: { ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } } } }] }));
   registerAppTool(server, 'open_image_workbench', {
@@ -93,7 +93,26 @@ export function createServer() {
   const entries = {
     image_status: ['本机推理状态', '读取服务是否就绪和全局队列数量，不读取其他页面的图片或提示词。', 'status', {}, true],
     image_import: ['导入图片', '登记用户指定的本机绝对路径、公开 HTTP(S) 图片直链或 base64 图片，返回 asset_ref。只接受一个来源。', 'import', { path: z.string().optional(), url: z.string().max(8192).optional(), base64: z.string().max(34952540).optional() }, false],
-    image_generate: ['生成或编辑图片', '使用本机 Qwen。image_ref 为空为文生图，否则编辑已登记图片。task_id 必须为新 UUID；重复相同 UUID 不重新生成。', 'submit', { task_id: id, prompt: z.string().min(1).max(8000), image_ref: z.string().optional(), width: z.number().int().min(256).max(1536).default(768), height: z.number().int().min(256).max(1536).default(768), steps: z.number().int().min(1).max(12).default(4), seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(42) }, false],
+    image_generate: [
+      '生成或编辑图片',
+      '使用 Qwen-Image 2.1 Turbo（默认，支持 2K / 多参考图 / 原生透明底 PNG）或 qwen2512_apache（Apache-2.0，文生图走 2512，有参考图走 Edit-2511）。image_ref 与 image_refs 均为空时文生图，否则按 <image1>.. 顺序参考编辑。task_id 必须为新 UUID；重复相同 UUID 不重新生成。',
+      'submit',
+      {
+        task_id: id,
+        prompt: z.string().min(1).max(8000),
+        profile: z.enum(['qwen21_turbo', 'qwen2512_apache']).optional(),
+        image_ref: z.string().optional(),
+        image_refs: z.array(z.string()).min(1).max(4).optional(),
+        transparent: z.boolean().optional(),
+        width: z.number().int().min(256).max(2048).optional(),
+        height: z.number().int().min(256).max(2048).optional(),
+        steps: z.number().int().min(1).max(40).optional(),
+        cfg: z.number().min(0.5).max(6).optional(),
+        shift: z.number().min(0.1).max(5).optional(),
+        seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+      },
+      false,
+    ],
     image_get_task: ['读取图片任务', '按原 task_id 查询同一 ComfyUI 任务与产物；不重复执行。', 'get', { task_id: id }, true],
     image_list_tasks: ['图片任务历史', '只列出本 MiniApp 登记的最近任务，不枚举其他 ComfyUI 页面的历史。', 'list', {}, true],
     image_cancel_task: ['取消选中任务', '只取消 task_id 对应的排队或运行任务，不全局中断其他页面。', 'cancel', { task_id: id }, false],

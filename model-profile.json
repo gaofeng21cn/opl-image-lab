@@ -1,11 +1,114 @@
 {
-  "model_repo": "Phr00t/Qwen-Image-Edit-Rapid-AIO",
-  "model_revision": "691024f438640508f8aa86414863fc15edfb8a84",
-  "model_file": "v23/Qwen-Rapid-AIO-NSFW-v23.safetensors",
-  "model_bytes": 28431840023,
-  "model_sha256": "fdb919fc81bea63f13759967fc92c9118142e5c70d4e6795199233a35eefa233",
   "comfy_source": "https://github.com/Comfy-Org/ComfyUI",
-  "comfy_commit": "36da3ff763687eab86a35e1019995dd1fb369b0d",
-  "display_name": "Qwen Rapid AIO NSFW v23",
-  "license": "Apache-2.0"
+  "comfy_commit": "b893c8950700d42762c6ce08dbd7acf659a384be",
+  "display_name": "Qwen-Image 2.1 Turbo",
+  "default_profile": "qwen21_turbo",
+  "license": "Qwen-Research",
+  "profiles": {
+    "qwen21_turbo": {
+      "display_name": "Qwen-Image 2.1 Turbo",
+      "license": "Qwen-Research",
+      "default_width": 1024,
+      "default_height": 1024,
+      "default_steps": 8,
+      "default_cfg": 1.0,
+      "max_refs": 4,
+      "supports_transparent": true,
+      "files": [
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "remote_path": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+          "target_dir": "diffusion_models",
+          "filename": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+          "bytes": 7256787829,
+          "sha256": "8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "remote_path": "text_encoders/qwen3vl_8b_w4a8.safetensors",
+          "target_dir": "text_encoders",
+          "filename": "qwen3vl_8b_w4a8.safetensors",
+          "bytes": 6312105364,
+          "sha256": "7754425e55e7bea2bfde4dde59a4cc236cb44e5ee9c215ea66ef8d47012824eb"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "remote_path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "target_dir": "vae",
+          "filename": "qwen_image_2.1_vae_bf16.safetensors",
+          "bytes": 675509688,
+          "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9"
+        }
+      ]
+    },
+    "qwen2512_apache": {
+      "display_name": "Qwen-Image 2512 + Edit-2511 (Apache-2.0)",
+      "license": "Apache-2.0",
+      "default_width": 1024,
+      "default_height": 1024,
+      "default_steps": 8,
+      "default_cfg": 1.0,
+      "max_refs": 3,
+      "supports_transparent": false,
+      "files": [
+        {
+          "repo": "Comfy-Org/Qwen-Image_ComfyUI",
+          "revision": "1f12b17be14c89b026c51a91d67c32f84bb047bc",
+          "remote_path": "split_files/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors",
+          "target_dir": "diffusion_models",
+          "filename": "qwen_image_2512_fp8_e4m3fn.safetensors",
+          "bytes": 20430679144,
+          "sha256": "5dc80554d5d83390046a2f4a94ece06afb7700bf7b0aaf8bde9769793875876b"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-Edit_ComfyUI",
+          "revision": "f68ace85e60b4a02a323e394253731947657b7d2",
+          "remote_path": "split_files/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors",
+          "target_dir": "diffusion_models",
+          "filename": "qwen_image_edit_2511_fp8mixed.safetensors",
+          "bytes": 20533762817,
+          "sha256": "c9fdc158e46d3b61ef75f21ae866ca2fe808bf4a53643120d1c1e87c19280a4e"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image_ComfyUI",
+          "revision": "1f12b17be14c89b026c51a91d67c32f84bb047bc",
+          "remote_path": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+          "target_dir": "text_encoders",
+          "filename": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+          "bytes": 9384670680,
+          "sha256": "cb5636d852a0ea9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image_ComfyUI",
+          "revision": "1f12b17be14c89b026c51a91d67c32f84bb047bc",
+          "remote_path": "split_files/vae/qwen_image_vae.safetensors",
+          "target_dir": "vae",
+          "filename": "qwen_image_vae.safetensors",
+          "bytes": 253806246,
+          "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+        },
+        {
+          "repo": "lightx2v/Qwen-Image-2512-Lightning",
+          "revision": "4609161e308ce82018a42c2a0c9b107e865bb751",
+          "remote_path": "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors",
+          "target_dir": "loras",
+          "filename": "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors",
+          "bytes": 849608296,
+          "sha256": "b48fb1a8edd939354579c1cf0b403c92f28879b32dddbaaa91b9d424bfc72081"
+        },
+        {
+          "repo": "lightx2v/Qwen-Image-Edit-2511-Lightning",
+          "revision": "107d238d68b8387e32843d0b4a2e24ceb0d3ad86",
+          "remote_path": "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors",
+          "target_dir": "loras",
+          "filename": "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors",
+          "bytes": 849608296,
+          "sha256": "a9e81a58a78f260f67b337a6f615e8fa4cd3bc79847c77b7d61a581b789b1ba8"
+        }
+      ]
+    }
+  }
 }

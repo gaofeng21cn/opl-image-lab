@@ -2,19 +2,19 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "opl-image",
-    "version": "0.1.2",
+    "version": "0.2.0",
     "intent": "app",
     "name": {
       "zh-CN": "OPL Image Lab",
       "en-US": "OPL Image Lab"
     },
     "summary": {
-      "zh-CN": "本机或局域网算力节点文生图、自然语言编辑和结果比较。",
-      "en-US": "Local or LAN Fleet node image generation, natural-language editing, and comparison."
+      "zh-CN": "基于 Qwen-Image 2.1 Turbo 与 2512 + Edit-2511 的文生图、多图参考编辑、透明底 PNG 与结果比较。",
+      "en-US": "Text-to-image, multi-reference editing, transparent PNGs, and comparison powered by Qwen-Image 2.1 Turbo and 2512 + Edit-2511."
     },
     "routing_summary": {
-      "zh-CN": "本机或局域网算力节点文生图、自然语言编辑和结果比较。",
-      "en-US": "Local or LAN Fleet node image generation, natural-language editing, and comparison."
+      "zh-CN": "基于 Qwen-Image 2.1 Turbo 与 2512 + Edit-2511 的文生图、多图参考编辑、透明底 PNG 与结果比较。",
+      "en-US": "Text-to-image, multi-reference editing, transparent PNGs, and comparison powered by Qwen-Image 2.1 Turbo and 2512 + Edit-2511."
     },
     "publisher": "gaofeng21cn",
     "license": "Apache-2.0",
