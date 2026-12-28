@@ -240,9 +240,18 @@ class FleetGpuLeaseTests(unittest.TestCase):
             root = Path(tmp)
             out_img = root / "results/agent-app/out.png"
             out_img.parent.mkdir(parents=True, exist_ok=True)
-            # Minimal valid 1x1 PNG header
+            # Complete valid 1x1 RGBA PNG (works with both Pillow and stdlib IHDR fallback).
+            import struct as _struct
+            import zlib as _zlib
+
+            def _chunk(tag: bytes, data: bytes) -> bytes:
+                return _struct.pack(">I", len(data)) + tag + data + _struct.pack(">I", _zlib.crc32(tag + data) & 0xFFFFFFFF)
+
             out_img.write_bytes(
-                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4"
+                b"\x89PNG\r\n\x1a\n"
+                + _chunk(b"IHDR", _struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                + _chunk(b"IDAT", _zlib.compress(b"\x00\x00\x00\x00\xff"))
+                + _chunk(b"IEND", b"")
             )
             ident = str(uuid.uuid4())
             rec = {
