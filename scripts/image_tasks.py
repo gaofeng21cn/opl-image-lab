@@ -31,7 +31,7 @@ except ModuleNotFoundError:
 _HTTP_STATUS_ERRORS = (httpx.HTTPStatusError, urllib.error.HTTPError) if httpx is not None else (urllib.error.HTTPError,)
 _HTTP_TRANSPORT_ERRORS = (httpx.HTTPError, OSError, urllib.error.URLError) if httpx is not None else (OSError, urllib.error.URLError)
 
-TRANSPARENT_PROMPT_SUFFIX = " On a fully transparent background, isolated subject, output as RGBA PNG with clean alpha transparency."
+TRANSPARENT_PROMPT_SUFFIX = ", isolated on a fully transparent background, PNG with transparent alpha channel, no backdrop, no floor shadow."
 MAX_CANVAS_PIXELS = 2048 * 2048
 
 
@@ -287,9 +287,9 @@ def _prompt_with_transparency(prompt: str, transparent: bool) -> str:
     if not transparent:
         return prompt
     lower = prompt.lower()
-    if any(token in lower for token in ("transparent", "rgba", "alpha")) or "透明" in prompt:
+    if "transparent background" in lower or "alpha channel" in lower or "transparent alpha" in lower:
         return prompt
-    return prompt + TRANSPARENT_PROMPT_SUFFIX
+    return prompt.rstrip(" .。") + TRANSPARENT_PROMPT_SUFFIX
 
 
 def build_workflow(request, ident):

@@ -169,6 +169,11 @@ class OwnerContract(unittest.TestCase):
         self.assertEqual(graph["14"]["inputs"]["model"], ["18", 0])
         self.assertEqual(graph["14"]["inputs"]["cfg"], 1.5)
 
+        zh_req = self.request(prompt="小绵羊图标，透明背景。", transparent=True)
+        self.execute("submit", **zh_req)
+        zh_graph = self.calls[-1][1]["prompt"]
+        self.assertIn("transparent alpha channel", zh_graph["3"]["inputs"]["prompt"].lower())
+
     def test_qwen2512_apache_routes_t2i_and_edit_and_rejects_transparent(self):
         if Image is None:
             self.skipTest("Pillow required for image fixture")
