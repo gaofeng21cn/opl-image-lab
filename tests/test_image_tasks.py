@@ -238,6 +238,50 @@ class OwnerContract(unittest.TestCase):
         self.assertEqual(len(self.execute("list")["tasks"]), 2)
         self.assertTrue(self.execute("asset", asset_ref=done["output"]["asset_ref"])["data_uri"].startswith("data:image/jpeg"))
 
+    def test_transparent_output_cleans_faint_alpha_noise_only_when_requested(self):
+        if Image is None:
+            self.skipTest("Pillow required for image fixture")
+        # 1. transparent=True cleans alpha 1..5 to 0 and clears RGB, preserves soft edge (120) and opaque (255)
+        req_t = self.request(transparent=True)
+        self.execute("submit", **req_t)
+        path_t = self.root / "results/agent-app/noisy_rgba.png"
+        path_t.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGBA", (4, 1), (0, 0, 0, 0))
+        img.putpixel((0, 0), (200, 100, 50, 3))    # faint background noise -> (0,0,0,0)
+        img.putpixel((1, 0), (200, 100, 50, 5))    # boundary noise -> (0,0,0,0)
+        img.putpixel((2, 0), (200, 100, 50, 120))  # soft edge -> preserved
+        img.putpixel((3, 0), (200, 100, 50, 255))  # opaque subject -> preserved
+        img.save(path_t)
+        self.history = {
+            req_t["task_id"]: {
+                "status": {"status_str": "success"},
+                "outputs": {"8": {"images": [{"type": "output", "filename": "noisy_rgba.png", "subfolder": "agent-app"}]}},
+            }
+        }
+        done_t = self.execute("get", task_id=req_t["task_id"])
+        self.assertEqual(done_t["status"], "completed")
+        with Image.open(path_t) as cleaned:
+            self.assertEqual(cleaned.getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertEqual(cleaned.getpixel((1, 0)), (0, 0, 0, 0))
+            self.assertEqual(cleaned.getpixel((2, 0)), (200, 100, 50, 120))
+            self.assertEqual(cleaned.getpixel((3, 0)), (200, 100, 50, 255))
+
+        # 2. transparent=False leaves faint alpha pixels untouched
+        req_o = self.request(transparent=False)
+        self.execute("submit", **req_o)
+        path_o = self.root / "results/agent-app/untouched_rgba.png"
+        img.save(path_o)
+        self.history = {
+            req_o["task_id"]: {
+                "status": {"status_str": "success"},
+                "outputs": {"8": {"images": [{"type": "output", "filename": "untouched_rgba.png", "subfolder": "agent-app"}]}},
+            }
+        }
+        done_o = self.execute("get", task_id=req_o["task_id"])
+        self.assertEqual(done_o["status"], "completed")
+        with Image.open(path_o) as raw:
+            self.assertEqual(raw.getpixel((0, 0)), (200, 100, 50, 3))
+
     def test_remote_comfy_node_uploads_multiple_refs_and_fetches_output(self):
         if Image is None:
             self.skipTest("Pillow required for image fixture")
