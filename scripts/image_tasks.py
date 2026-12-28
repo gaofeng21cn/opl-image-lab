@@ -448,6 +448,8 @@ def refresh(record):
                         path = fetch_remote_output(image)
                     if not path.is_file():
                         raise ValueError("生成文件不可用，请检查结果目录。")
+                    if record.get("request", {}).get("transparent"):
+                        _clean_transparent_alpha(path, threshold=5)
                     dimensions = _image_dimensions(path)
                     _transition(
                         record,
@@ -566,6 +568,47 @@ def control(action):
         api("POST", "/qwen-workbench/stop", json={})
         return {"status": "stopping"}
     raise ValueError("未知服务操作。")
+
+
+def _clean_transparent_alpha(path: Path, threshold: int = 5) -> None:
+    """Zero faint background alpha noise (1..threshold) and clear RGB on fully transparent pixels."""
+    if Image is None:
+        return
+    with Image.open(path) as image:
+        if "A" not in image.getbands():
+            return
+        extrema = image.getchannel("A").getextrema()
+        if not extrema or extrema[0] >= 255:
+            return
+        rgba = image.convert("RGBA")
+        r, g, b, a = rgba.split()
+        cleaned_a = a.point(lambda p: 0 if p <= threshold else p)
+        nonzero_mask = cleaned_a.point(lambda p: 255 if p > 0 else 0)
+        zero = Image.new("L", rgba.size, 0)
+        cleaned = Image.merge(
+            "RGBA",
+            (
+                Image.composite(r, zero, nonzero_mask),
+                Image.composite(g, zero, nonzero_mask),
+                Image.composite(b, zero, nonzero_mask),
+                cleaned_a,
+            ),
+        )
+        # Preserve ComfyUI PNG metadata if present while saving atomically.
+        pnginfo = None
+        if image.info:
+            try:
+                from PIL import PngImagePlugin
+                pnginfo = PngImagePlugin.PngInfo()
+                for k, v in image.info.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        pnginfo.add_text(k, v)
+            except Exception:
+                pnginfo = None
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        cleaned.save(tmp, format="PNG", pnginfo=pnginfo)
+        tmp.chmod(0o600)
+        tmp.replace(path)
 
 
 def _has_effective_alpha(image) -> bool:
