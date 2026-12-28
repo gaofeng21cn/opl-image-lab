@@ -46,7 +46,8 @@ def _image_dimensions(path: Path) -> tuple[int, int]:
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from settings import CODE_ROOT, WORKSPACE, COMFY_URL, COMFY_IS_LOCAL, PROFILE, PYTHON  # noqa: E402
+from settings import CODE_ROOT, WORKSPACE, COMFY_URL, COMFY_IS_LOCAL, PROFILE, PYTHON, SETTINGS  # noqa: E402
+import fleet_gpu_lease  # noqa: E402
 
 ROOT = WORKSPACE
 sys.path.insert(0, str(CODE_ROOT / "custom_nodes/qwen_rapid"))
@@ -427,8 +428,38 @@ def canonical_request(data):
     }
 
 
+def _release_task_lease_if_terminal(record: dict) -> bool:
+    """Release `record['fleet_lease']` once the task reaches a terminal state."""
+    if record.get("status") not in TERMINAL:
+        return False
+    lease_doc = record.get("fleet_lease")
+    if not isinstance(lease_doc, dict) or lease_doc.get("released_at"):
+        return False
+    fleet_gpu_lease.release_gpu_lease(lease_doc)
+    lease_doc["released_at"] = time.time()
+    return True
+
+
+def _reap_terminal_task_leases() -> int:
+    released = 0
+    tasks_dir = STATE / "tasks"
+    if not tasks_dir.is_dir():
+        return 0
+    for path in tasks_dir.glob("*.json"):
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if _release_task_lease_if_terminal(rec):
+            save(rec)
+            released += 1
+    return released
+
+
 def refresh(record):
     if record["status"] in TERMINAL:
+        if _release_task_lease_if_terminal(record):
+            save(record)
         return record
     ident = record["task_id"]
     try:
@@ -488,6 +519,7 @@ def refresh(record):
         record["backend_offline"] = True
         return record
     record.pop("backend_offline", None)
+    _release_task_lease_if_terminal(record)
     save(record)
     return record
 
@@ -504,8 +536,19 @@ def submit(data):
         if IS_LOCAL:
             raise ValueError("本机推理服务尚未启动，请点击「启动推理服务」。")
         raise ValueError(f"远端推理节点（{COMFY}）尚未就绪，请确认目标节点 ComfyUI 已启动并可达。")
-    graph = build_workflow(request, ident)
+    node_id = fleet_gpu_lease.resolve_fleet_node(COMFY, SETTINGS)
+    lease_doc = fleet_gpu_lease.acquire_gpu_lease(node_id, ident) if node_id else None
+    if lease_doc is not None:
+        fleet_gpu_lease.request_peer_tts_unload(COMFY)
+    try:
+        graph = build_workflow(request, ident)
+    except Exception:
+        if lease_doc is not None:
+            fleet_gpu_lease.release_gpu_lease(lease_doc)
+        raise
     record = {"task_id": ident, "status": "submitting", "request": request, "created_at": time.time()}
+    if lease_doc is not None:
+        record["fleet_lease"] = lease_doc
     save(record)
     try:
         result = api("POST", "/prompt", json={"prompt_id": ident, "client_id": "opl-image-" + ident, "prompt": graph})
@@ -522,6 +565,7 @@ def submit(data):
         )
     except _HTTP_TRANSPORT_ERRORS:
         _transition(record, "unknown", message="提交结果待核对，未重复发送。")
+    _release_task_lease_if_terminal(record)
     save(record)
     return record
 
@@ -540,6 +584,7 @@ def cancel(data):
         _transition(record, "cancel_requested", message="已请求取消选中任务。")
     else:
         _transition(record, "cancelled", message="后台队列无此运行任务，已标记为取消。")
+    _release_task_lease_if_terminal(record)
     save(record)
     return record
 
@@ -561,6 +606,7 @@ def control(action):
         raise ValueError("还有正在运行或排队的任务，请完成或取消后再操作。")
     if action == "release":
         api("POST", "/free", json={"unload_models": True, "free_memory": True})
+        _reap_terminal_task_leases()
         return {"status": "release_requested", "message": "已请求卸载模型；下次生成会重新加载。"}
     if action == "stop":
         if not IS_LOCAL:

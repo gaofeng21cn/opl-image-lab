@@ -64,6 +64,9 @@ cd miniapp && npm ci && npm run build && npm test
 
 Set `OPL_IMAGE_COMFY_URL` (or `"comfy_url"` in workspace `settings.json`, e.g., `http://<gpu-node>:28189`) to route inference to a dedicated GPU host over LAN or Tailscale. Inputs are uploaded via ComfyUI `/upload/image`, outputs are downloaded back into local `results/` via `/view`, and remote start/stop actions are guarded against accidental shutdown of shared nodes.
 
+- **Idle VRAM auto-unload (`custom_nodes/opl_idle_unload`)**: Set `OPL_COMFY_IDLE_UNLOAD_SEC=180` (default `180`, `<= 0` disables) on shared ComfyUI nodes so idle model weights automatically unload via `unload_models` + `free_memory` without stopping the server. Monitor via `GET /opl-idle-unload/status`.
+- **Optional OPL Fleet GPU lease & peer cooperation**: When `fleet_node` is set in `settings.json` (or matched from `~/.config/opl-flow/fleet/routes.json`) and `opl-fleet` is installed, remote submissions acquire a short shared-node `gpu-exclusive` lease (fail-closed on capacity conflicts, fail-open if `opl-fleet` is absent), politely ask an idle peer `opl-tts-daemon` (`:18940`) to unload weights, and release the lease automatically when the task reaches a terminal state. Set `OPL_IMAGE_FLEET_LEASE_DISABLE=1` to bypass.
+
 ## Runtime behavior
 
 All open MiniApp pages share one ComfyUI queue. Cancellation targets one task ID. Releasing model memory and stopping ComfyUI are global operations and are refused while any task is running or queued. Closing the MiniApp leaves the task running.
