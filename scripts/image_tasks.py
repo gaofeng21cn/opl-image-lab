@@ -126,30 +126,56 @@ def load(value):
     return json.loads(path.read_text())
 
 
-def _request_bytes(method: str, route: str, *, data_bytes: bytes | None = None, headers: dict[str, str] | None = None, timeout: int = 30) -> bytes:
+def _runtime_settings() -> dict:
+    return SETTINGS if COMFY == COMFY_URL else {}
+
+
+def _effective_comfy_url(base_url: str | None = None) -> str:
+    if isinstance(base_url, str) and base_url.strip() and base_url.strip().lower() not in {"auto", "fleet", "opl-fleet"}:
+        return base_url.strip().rstrip("/")
+    cfg = _runtime_settings()
+    if fleet_gpu_lease.is_fleet_managed_endpoint(COMFY, cfg):
+        resolved = fleet_gpu_lease.resolve_active_comfy_endpoint(COMFY, cfg)
+        if resolved:
+            return resolved
+        raise urllib.error.URLError("no online Fleet ComfyUI endpoint resolved")
+    return COMFY.rstrip("/")
+
+
+def _request_bytes(
+    method: str,
+    route: str,
+    *,
+    data_bytes: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 30,
+    base_url: str | None = None,
+) -> bytes:
+    target_base = _effective_comfy_url(base_url)
     req_headers = dict(headers or {})
     if httpx is not None:
-        with httpx.Client(base_url=COMFY, timeout=timeout, trust_env=False) as client:
+        with httpx.Client(base_url=target_base, timeout=timeout, trust_env=False) as client:
             response = client.request(method, route, content=data_bytes, headers=req_headers)
             response.raise_for_status()
             return response.content
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(COMFY.rstrip("/") + route, data=data_bytes, headers=req_headers, method=method)
+    req = urllib.request.Request(target_base.rstrip("/") + route, data=data_bytes, headers=req_headers, method=method)
     with opener.open(req, timeout=timeout) as resp:
         return resp.read()
 
 
 def api(method, route, **kwargs):
+    base_url = kwargs.pop("base_url", None)
     data_bytes = None
     headers = {}
     if "json" in kwargs and kwargs["json"] is not None:
         data_bytes = json.dumps(kwargs["json"]).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    raw = _request_bytes(method, route, data_bytes=data_bytes, headers=headers, timeout=20)
+    raw = _request_bytes(method, route, data_bytes=data_bytes, headers=headers, timeout=20, base_url=base_url)
     return json.loads(raw.decode("utf-8")) if raw else {}
 
 
-def upload_remote_input(local_png: Path) -> str:
+def upload_remote_input(local_png: Path, *, base_url: str | None = None) -> str:
     """Stage an input PNG onto a remote ComfyUI node via standard `POST /upload/image`."""
     boundary = "----OplImageLabBoundary" + uuid.uuid4().hex
     png_bytes = local_png.read_bytes()
@@ -171,6 +197,7 @@ def upload_remote_input(local_png: Path) -> str:
         data_bytes=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         timeout=45,
+        base_url=base_url,
     )
     meta = json.loads(raw.decode("utf-8")) if raw else {}
     uploaded_name = Path(str(meta.get("name") or local_png.name)).name
@@ -178,7 +205,7 @@ def upload_remote_input(local_png: Path) -> str:
     return f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name
 
 
-def fetch_remote_output(image_meta: dict) -> Path:
+def fetch_remote_output(image_meta: dict, *, base_url: str | None = None) -> Path:
     """Download a completed output PNG from a remote ComfyUI node (`GET /view`) into local `results/`."""
     filename = Path(str(image_meta["filename"])).name
     raw_subfolder = str(image_meta.get("subfolder") or "").strip("/")
@@ -191,7 +218,7 @@ def fetch_remote_output(image_meta: dict) -> Path:
         "subfolder": raw_subfolder,
         "type": str(image_meta.get("type") or "output"),
     })
-    raw_bytes = _request_bytes("GET", f"/view?{query}", timeout=60)
+    raw_bytes = _request_bytes("GET", f"/view?{query}", timeout=60, base_url=base_url)
     if not raw_bytes or len(raw_bytes) > 64 * 1024 * 1024:
         raise ValueError("远端生成图片读取失败或超出大小上限。")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -202,14 +229,20 @@ def fetch_remote_output(image_meta: dict) -> Path:
     return dest
 
 
-def queue():
-    return api("GET", "/queue")
+def queue(*, base_url: str | None = None):
+    return api("GET", "/queue", base_url=base_url)
 
 
-def service_status():
+def service_status(*, base_url: str | None = None):
     try:
-        data = queue()
-        return {"ready": True, "running": len(data.get("queue_running", [])), "pending": len(data.get("queue_pending", []))}
+        resolved_ep = _effective_comfy_url(base_url)
+        data = queue(base_url=resolved_ep)
+        return {
+            "ready": True,
+            "running": len(data.get("queue_running", [])),
+            "pending": len(data.get("queue_pending", [])),
+            "endpoint": resolved_ep,
+        }
     except _HTTP_TRANSPORT_ERRORS:
         return {"ready": False, "running": 0, "pending": 0}
 
@@ -270,14 +303,15 @@ def import_image(data):
     return describe_asset("input:" + digest)
 
 
-def _stage_input_ref(ref: str) -> str:
+def _stage_input_ref(ref: str, *, base_url: str | None = None, is_local: bool | None = None) -> str:
     path = resolve_asset(ref)
     if ref.startswith("result:"):
         imported = import_image({"path": str(path)})
         path = resolve_asset(imported["asset_ref"])
-    if IS_LOCAL:
+    use_local = IS_LOCAL if is_local is None else bool(is_local)
+    if use_local:
         return path.relative_to(ROOT / "inputs").as_posix()
-    return upload_remote_input(path)
+    return upload_remote_input(path, base_url=base_url)
 
 
 def _load_workflow(filename: str) -> dict:
@@ -293,10 +327,10 @@ def _prompt_with_transparency(prompt: str, transparent: bool) -> str:
     return prompt.rstrip(" .。") + TRANSPARENT_PROMPT_SUFFIX
 
 
-def build_workflow(request, ident):
+def build_workflow(request, ident, *, base_url: str | None = None, is_local: bool | None = None):
     profile_id = request["profile"]
     refs = list(request.get("image_refs") or ([request["image_ref"]] if request.get("image_ref") else []))
-    staged_refs = [_stage_input_ref(ref) for ref in refs]
+    staged_refs = [_stage_input_ref(ref, base_url=base_url, is_local=is_local) for ref in refs]
     prefix = "agent-app/" + ident
 
     if profile_id == "qwen21_turbo":
@@ -462,8 +496,10 @@ def refresh(record):
             save(record)
         return record
     ident = record["task_id"]
+    rec_base_url = record.get("comfy_endpoint") or None
+    rec_is_local = record.get("comfy_is_local", IS_LOCAL)
     try:
-        history = api("GET", "/history/" + ident).get(ident)
+        history = api("GET", "/history/" + ident, base_url=rec_base_url).get(ident)
         if history:
             outputs = history.get("outputs", {})
             images = [image for node in outputs.values() for image in node.get("images", []) if image.get("type") == "output"]
@@ -475,8 +511,8 @@ def refresh(record):
                     results_root = (ROOT / "results").resolve()
                     if not path.resolve().is_relative_to(results_root):
                         raise ValueError("生成文件不可用，请检查结果目录。")
-                    if not path.is_file() and not IS_LOCAL:
-                        path = fetch_remote_output(image)
+                    if not path.is_file() and not rec_is_local:
+                        path = fetch_remote_output(image, base_url=rec_base_url)
                     if not path.is_file():
                         raise ValueError("生成文件不可用，请检查结果目录。")
                     if record.get("request", {}).get("transparent"):
@@ -505,7 +541,7 @@ def refresh(record):
                     message="任务已取消。" if interrupted else "生成失败，请检查 ComfyUI 日志。",
                 )
         else:
-            data = queue()
+            data = queue(base_url=rec_base_url)
             if any(item[1] == ident for item in data.get("queue_running", [])):
                 if record["status"] != "cancel_requested":
                     _transition(record, "running")
@@ -532,26 +568,55 @@ def submit(data):
         if record["request"] != request:
             raise ValueError("这个任务编号已经用于另一组参数，请新建任务。")
         return refresh(record)
-    if not service_status()["ready"]:
-        if IS_LOCAL:
+
+    cfg = _runtime_settings()
+    fleet_managed = fleet_gpu_lease.is_fleet_managed_endpoint(COMFY, cfg)
+    lease_doc = None
+    target_comfy = COMFY
+    target_is_local = IS_LOCAL
+
+    if fleet_managed:
+        lease_doc = fleet_gpu_lease.acquire_image_capability(
+            ident,
+            request=request,
+            comfy_url=COMFY,
+            settings=cfg,
+        )
+        if lease_doc is not None:
+            target_comfy = lease_doc["endpoint"]
+            target_is_local = lease_doc.get("tier") == "local"
+
+    if not service_status(base_url=target_comfy)["ready"]:
+        if lease_doc is not None:
+            fleet_gpu_lease.release_gpu_lease(lease_doc)
+        if target_is_local:
             raise ValueError("本机推理服务尚未启动，请点击「启动推理服务」。")
-        raise ValueError(f"远端推理节点（{COMFY}）尚未就绪，请确认目标节点 ComfyUI 已启动并可达。")
-    node_id = fleet_gpu_lease.resolve_fleet_node(COMFY, SETTINGS)
-    lease_doc = fleet_gpu_lease.acquire_gpu_lease(node_id, ident) if node_id else None
-    if lease_doc is not None:
-        fleet_gpu_lease.request_peer_tts_unload(COMFY)
+        raise ValueError(f"远端推理节点（{target_comfy}）尚未就绪，请确认目标节点 ComfyUI 已启动并可达。")
+
     try:
-        graph = build_workflow(request, ident)
+        graph = build_workflow(request, ident, base_url=target_comfy, is_local=target_is_local)
     except Exception:
         if lease_doc is not None:
             fleet_gpu_lease.release_gpu_lease(lease_doc)
         raise
-    record = {"task_id": ident, "status": "submitting", "request": request, "created_at": time.time()}
+    record = {
+        "task_id": ident,
+        "status": "submitting",
+        "request": request,
+        "created_at": time.time(),
+        "comfy_endpoint": target_comfy,
+        "comfy_is_local": target_is_local,
+    }
     if lease_doc is not None:
         record["fleet_lease"] = lease_doc
     save(record)
     try:
-        result = api("POST", "/prompt", json={"prompt_id": ident, "client_id": "opl-image-" + ident, "prompt": graph})
+        result = api(
+            "POST",
+            "/prompt",
+            json={"prompt_id": ident, "client_id": "opl-image-" + ident, "prompt": graph},
+            base_url=target_comfy,
+        )
         if result.get("prompt_id") != ident:
             _transition(record, "unknown", message="后台返回的任务编号不一致，请核对原任务。")
         else:
@@ -574,13 +639,14 @@ def cancel(data):
     record = refresh(load(data["task_id"]))
     if record["status"] not in ACTIVE:
         return record
-    q = queue()
+    rec_base_url = record.get("comfy_endpoint") or None
+    q = queue(base_url=rec_base_url)
     ident = record["task_id"]
     if any(item[1] == ident for item in q.get("queue_pending", [])):
-        api("POST", "/queue", json={"delete": [ident]})
+        api("POST", "/queue", json={"delete": [ident]}, base_url=rec_base_url)
         _transition(record, "cancelled", message="已移除选中排队任务。")
     elif any(item[1] == ident for item in q.get("queue_running", [])):
-        api("POST", "/interrupt", json={"prompt_id": ident})
+        api("POST", "/interrupt", json={"prompt_id": ident}, base_url=rec_base_url)
         _transition(record, "cancel_requested", message="已请求取消选中任务。")
     else:
         _transition(record, "cancelled", message="后台队列无此运行任务，已标记为取消。")
@@ -671,13 +737,15 @@ def execute(data):
     if operation == "status":
         default_profile = PROFILE.get("default_profile", "qwen21_turbo")
         profiles = _profiles_summary()
+        svc = service_status()
+        adv_url = svc.get("endpoint") or (COMFY if COMFY != "auto" else "")
         return {
-            "service": service_status(),
+            "service": svc,
             "workspace": str(ROOT),
             "model": profiles.get(default_profile, {}).get("display_name", PROFILE["display_name"]),
             "default_profile": default_profile,
             "profiles": profiles,
-            "advanced_url": COMFY,
+            "advanced_url": adv_url,
             "remote": not IS_LOCAL,
         }
     if operation == "import":

@@ -62,10 +62,10 @@ cd miniapp && npm ci && npm run build && npm test
 
 ### Remote Fleet ComfyUI node
 
-Set `OPL_IMAGE_COMFY_URL` (or `"comfy_url"` in workspace `settings.json`, e.g., `http://<gpu-node>:28189`) to route inference to a dedicated GPU host over LAN or Tailscale. Inputs are uploaded via ComfyUI `/upload/image`, outputs are downloaded back into local `results/` via `/view`, and remote start/stop actions are guarded against accidental shutdown of shared nodes.
+Set `OPL_IMAGE_COMFY_URL=auto` (or `"comfy_url": "auto"` in workspace `settings.json`) to route inference dynamically through OPL Fleet (`opl-fleet cap acquire/release image.*`), with automatic primary-to-secondary GPU failover, warm-model affinity, and cooperative idle peer eviction.
 
 - **Idle VRAM auto-unload (`custom_nodes/opl_idle_unload`)**: Set `OPL_COMFY_IDLE_UNLOAD_SEC=180` (default `180`, `<= 0` disables) on shared ComfyUI nodes so idle model weights automatically unload via `unload_models` + `free_memory` without stopping the server. Monitor via `GET /opl-idle-unload/status`.
-- **Optional OPL Fleet GPU lease & peer cooperation**: When `fleet_node` is set in `settings.json` (or matched from `~/.config/opl-flow/fleet/routes.json`) and `opl-fleet` is installed, remote submissions acquire a short shared-node `gpu-exclusive` lease (fail-closed on capacity conflicts, fail-open if `opl-fleet` is absent), politely ask an idle peer `opl-tts-daemon` (`:18940`) to unload weights, and release the lease automatically when the task reaches a terminal state. Set `OPL_IMAGE_FLEET_LEASE_DISABLE=1` to bypass.
+- **Unified OPL Fleet GPU capability lease**: Remote submissions call `opl-fleet cap acquire image.*` (native JSON, `--on-busy failover`, fail-closed on shared GPU capacity conflicts so shared CUDA nodes never run unleased), bind the returned dynamic ComfyUI endpoint to the task record, and release the lease automatically via `opl-fleet cap release` when the task reaches a terminal state.
 
 ## Runtime behavior
 

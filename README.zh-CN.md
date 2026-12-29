@@ -62,10 +62,10 @@ cd miniapp && npm ci && npm run build && npm test
 
 ### 连接远端 Fleet GPU ComfyUI 节点
 
-通过环境变量 `OPL_IMAGE_COMFY_URL` 或工作区 `settings.json` 中的 `"comfy_url"`（例如 `http://<gpu-node>:28189`）直接路由至局域网或 Tailscale 上的 GPU 节点。参考图通过 `/upload/image` 自动上传，成图通过 `/view` 拉回本机 `results/`；远端节点模式禁止客户端误停共享服务，队列空闲时仍可释放显存。
+通过环境变量 `OPL_IMAGE_COMFY_URL=auto` 或工作区 `settings.json` 中的 `"comfy_url": "auto"` 统一委托 OPL Fleet（`opl-fleet cap acquire/release image.*`）动态选卡，原生支持主副卡自动容灾、热模亲和路由与空闲对端协作卸载；参考图通过 `/upload/image` 自动上传，成图通过 `/view` 拉回本机 `results/`。
 
-- **空闲显存自动卸载（`custom_nodes/opl_idle_unload`）**：在共享 ComfyUI 节点设置 `OPL_COMFY_IDLE_UNLOAD_SEC=180`（默认 `180` 秒，`<= 0` 关闭），队列连续空闲后自动触发 `unload_models` + `free_memory` 释放显存与模型内存，不中断服务端口；可通过 `GET /opl-idle-unload/status` 查看状态。
-- **可选 OPL Fleet GPU 租约与对等协作**：在 `settings.json` 配置 `fleet_node`（或自动匹配 `~/.config/opl-flow/fleet/routes.json`）且本机装有 `opl-fleet` 时，远端生图提交前申领短时 `gpu-exclusive` 共享租约（容量冲突直接拦截，无 `opl-fleet` 时静默降级），若同机 `opl-tts-daemon`（`:18940`）空转则礼貌请求卸载显存，任务进入终态自动释放租约。设 `OPL_IMAGE_FLEET_LEASE_DISABLE=1` 可跳过。
+- **空闲显存自动卸载（`custom_nodes/opl_idle_unload`）**：在共享 ComfyUI 节点设置 `OPL_COMFY_IDLE_UNLOAD_SEC=180`（默认 `180` 秒，`<= 0` 关闭）作为 L1 兜底，队列连续空闲后自动触发 `unload_models` + `free_memory` 释放显存与模型内存，不中断服务端口；可通过 `GET /opl-idle-unload/status` 查看状态。
+- **统一 OPL Fleet 能力租约**：远端生图提交前通过 `opl-fleet cap acquire image.*`（原生 JSON、`--on-busy failover`，共享节点容量冲突或无租约严格 Fail-Closed 拦截，绝不无租约裸跑共享 GPU）获取动态端点并绑定至任务记录，任务进入终态自动调用 `opl-fleet cap release` 释放租约。
 
 ## 运行行为
 

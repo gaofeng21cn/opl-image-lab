@@ -93,7 +93,16 @@ def resolve_comfy_endpoint(
                 raise ValueError("comfy_url must be a URL string.")
             raw_override = cfg_url.strip()
 
+    if raw_override.lower() in {"auto", "fleet", "opl-fleet"}:
+        return "auto", False
     if not raw_override:
+        if (
+            resolved_env.get("OPL_IMAGE_FLEET_CAPABILITY", "").strip()
+            or resolved_env.get("OPL_IMAGE_FLEET_NODE", "").strip()
+            or settings.get("fleet_capability")
+            or settings.get("fleet_node")
+        ):
+            return "auto", False
         return f"http://127.0.0.1:{default_port}", True
 
     parsed = urllib.parse.urlsplit(raw_override)
