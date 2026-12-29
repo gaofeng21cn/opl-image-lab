@@ -1,4 +1,11 @@
-"""Optional OPL Fleet GPU lease & peer TTS cooperative unload helper (stdlib-only, fail-open)."""
+"""Thin OPL Fleet GPU capability adapter (`opl-fleet cap acquire/release image.*`).
+
+Eliminates private route parsing, peer TTS unload glue, and deprecated `--json` /
+`--allow-interactive` flags in favor of the v2 SSOT (`opl-fleet cap`) contract:
+- Native JSON output from `opl-fleet-core` / `opl-fleet`
+- Automatic 4090 -> 3090 failover (`--on-busy failover`) and warm-model affinity
+- Strict fail-closed on shared CUDA nodes (never bare-runs a shared GPU without a lease)
+"""
 from __future__ import annotations
 
 import json
@@ -8,84 +15,90 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-_CAPACITY_CONFLICT_TOKENS = (
-    "slot_capacity_exceeded",
-    "active_lease",
-    "exclusive_tag_conflict",
-)
+_FLEET_AUTO_TOKENS = {"auto", "fleet", "opl-fleet"}
 
 
 def _find_opl_fleet_bin() -> str | None:
-    found = shutil.which("opl-fleet")
-    if found:
-        return found
-    candidate = Path.home() / ".local/bin/opl-fleet"
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
+    for name in ("opl-fleet-core", "opl-fleet"):
+        found = shutil.which(name)
+        if found:
+            return found
+        candidate = Path.home() / ".local/bin" / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     return None
 
 
-def _routes_path(env: dict[str, str]) -> Path:
-    explicit = env.get("OPL_FLEET_ROUTES_PATH", "").strip() or env.get("OPL_FLEET_ROUTES", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    return Path.home() / ".config/opl-flow/fleet/routes.json"
-
-
-def resolve_fleet_node(
+def is_fleet_managed_endpoint(
     comfy_url: str,
     settings: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
-) -> str | None:
-    """Resolve the OPL Fleet node_id corresponding to `comfy_url` (None for loopback or unmapped hosts)."""
+) -> bool:
+    """Return True when inference targets OPL Fleet shared CUDA nodes rather than local loopback."""
     resolved_env = os.environ if env is None else env
     cfg = settings or {}
+    if resolved_env.get("OPL_IMAGE_FLEET_LEASE_DISABLE", "").strip() == "1":
+        return False
+    raw_url = (
+        resolved_env.get("OPL_IMAGE_COMFY_URL", "").strip()
+        or str(cfg.get("comfy_url") or "").strip()
+        or (comfy_url or "").strip()
+    )
+    if raw_url.lower() in _FLEET_AUTO_TOKENS:
+        return True
+    if resolved_env.get("OPL_IMAGE_FLEET_CAPABILITY", "").strip() or cfg.get("fleet_capability"):
+        return True
+    if resolved_env.get("OPL_IMAGE_FLEET_NODE", "").strip() or cfg.get("fleet_node"):
+        return True
+    parsed = urllib.parse.urlsplit(raw_url)
+    host = (parsed.hostname or "").strip().lower()
+    return bool(host and host not in _LOOPBACK_HOSTS)
 
-    explicit = resolved_env.get("OPL_IMAGE_FLEET_NODE", "").strip()
-    if not explicit:
-        raw_cfg = cfg.get("fleet_node")
-        if isinstance(raw_cfg, str):
-            explicit = raw_cfg.strip()
+
+def select_image_capability(
+    request: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Map an OPL Image Lab request to a logical `image.*` Fleet capability."""
+    resolved_env = os.environ if env is None else env
+    cfg = settings or {}
+    explicit = (
+        resolved_env.get("OPL_IMAGE_FLEET_CAPABILITY", "").strip()
+        or str(cfg.get("fleet_capability") or "").strip()
+    )
     if explicit:
         return explicit
-
-    parsed = urllib.parse.urlsplit(comfy_url or "")
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in _LOOPBACK_HOSTS:
-        return None
-
-    rpath = _routes_path(resolved_env)
-    if not rpath.is_file():
-        return None
-    try:
-        doc = json.loads(rpath.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-    routes = doc.get("routes") if isinstance(doc, dict) else None
-    if not isinstance(routes, dict):
-        return None
-    for node_id, meta in routes.items():
-        if not isinstance(meta, dict):
-            continue
-        for key in ("lan_host", "tailscale_host", "ssh", "lan_ssh"):
-            val = meta.get(key)
-            if isinstance(val, str) and val.strip().lower() == host:
-                return str(node_id)
-    return None
+    req = request or {}
+    if req.get("image_refs") or req.get("image_ref"):
+        return "image.edit_nsfw"
+    return "image.realistic_nsfw"
 
 
-def _run_fleet_json(args: list[str], *, timeout: float = 12.0) -> tuple[int, dict[str, Any], str]:
+def resolve_requested_node(
+    settings: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Return `'auto'` for dynamic 4090 -> 3090 failover unless pinning is explicitly requested."""
+    resolved_env = os.environ if env is None else env
+    cfg = settings or {}
+    env_node = resolved_env.get("OPL_IMAGE_FLEET_NODE", "").strip()
+    if env_node:
+        return env_node
+    if cfg.get("fleet_pin_node") is True and isinstance(cfg.get("fleet_node"), str) and cfg["fleet_node"].strip():
+        return cfg["fleet_node"].strip()
+    return "auto"
+
+
+def _run_fleet_native(args: list[str], *, timeout: float = 15.0) -> tuple[int, dict[str, Any], str]:
     fleet_bin = _find_opl_fleet_bin()
     if not fleet_bin:
         return 127, {}, "opl_fleet_missing"
-    cmd = [fleet_bin, *args, "--json"]
+    cmd = [fleet_bin, *args]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -104,133 +117,140 @@ def _run_fleet_json(args: list[str], *, timeout: float = 12.0) -> tuple[int, dic
     return proc.returncode, payload, err_txt
 
 
-def acquire_gpu_lease(
-    node_id: str | None,
-    task_id: str,
-    *,
-    ttl_seconds: int = 900,
-    priority: int = 850,
+def resolve_active_comfy_endpoint(
+    fallback_url: str,
+    settings: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
-) -> dict[str, Any] | None:
-    """Acquire a short shared-node GPU lease via `opl-fleet` (Fail-Closed on capacity conflict, Fail-Open if CLI absent)."""
-    resolved_env = os.environ if env is None else env
-    if resolved_env.get("OPL_IMAGE_FLEET_LEASE_DISABLE", "").strip() == "1":
-        return None
-    if not node_id or not _find_opl_fleet_bin():
-        return None
-
-    owner_task = f"opl-image-{str(task_id)[:12]}"
-    rc, payload, err_txt = _run_fleet_json(
-        [
-            "lease",
-            "acquire",
-            node_id,
-            "--owner-task",
-            owner_task,
-            "--workload-class",
-            "foreground",
-            "--priority",
-            str(int(priority)),
-            "--ttl-seconds",
-            str(int(ttl_seconds)),
-            "--slots",
-            "1",
-            "--shared-node",
-            "--exclusive-tags",
-            "gpu-exclusive",
-            "--allow-drifted",
-            "--allow-interactive",
-        ],
-        timeout=12.0,
-    )
-    lease_obj = payload.get("lease") if isinstance(payload, dict) else None
-    if rc == 0 and isinstance(lease_obj, dict) and lease_obj.get("lease_id"):
-        return {
-            "node_id": node_id,
-            "lease_id": str(lease_obj["lease_id"]),
-            "generation": int(lease_obj.get("generation") or 1),
-            "nonce": str(lease_obj.get("nonce") or ""),
-            "owner_task": owner_task,
-            "acquired_at": time.time(),
-        }
-
-    err_blob = f"{payload.get('error_code') if isinstance(payload, dict) else ''} {err_txt}".lower()
-    if any(tok in err_blob for tok in _CAPACITY_CONFLICT_TOKENS):
-        raise RuntimeError("远端 GPU 节点当前被其他高优任务租用中，请稍后再试。")
-
-    print(f"[opl-image] fleet lease acquire skipped ({node_id}): {err_txt[:160]}", file=sys.stderr, flush=True)
+) -> str | None:
+    """Resolve the best currently online ComfyUI endpoint from `opl-fleet cap resolve` without holding a lease."""
+    if not is_fleet_managed_endpoint(fallback_url, settings, env):
+        return fallback_url
+    cap = select_image_capability(None, settings, env)
+    node = resolve_requested_node(settings, env)
+    rc, payload, _ = _run_fleet_native(["cap", "resolve", cap, "--node", node], timeout=5.0)
+    ep = payload.get("endpoint") if isinstance(payload, dict) else None
+    if rc == 0 and isinstance(ep, str) and ep.strip():
+        return ep.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(fallback_url or "")
+    if parsed.scheme in ("http", "https") and parsed.hostname and parsed.hostname.lower() not in _LOOPBACK_HOSTS:
+        return fallback_url.rstrip("/")
     return None
 
 
-def release_gpu_lease(lease_doc: dict[str, Any] | None) -> bool:
-    """Idempotently release a previously acquired OPL Fleet GPU lease (Fail-Open)."""
+def acquire_image_capability(
+    task_id: str,
+    *,
+    request: dict[str, Any] | None = None,
+    comfy_url: str = "",
+    settings: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+    ttl_seconds: int = 300,
+    priority: int = 850,
+    on_busy: str = "failover",
+) -> dict[str, Any] | None:
+    """Acquire an `image.*` capability lease & dynamic ComfyUI endpoint via `opl-fleet cap acquire`.
+
+    Fail-Closed for shared Fleet GPU execution: if `opl-fleet` is missing, all CUDA nodes are busy,
+    or no eligible GPU is online, raises `RuntimeError` rather than running unleased on a shared node.
+    Returns `None` only when operating against an explicitly local loopback ComfyUI instance.
+    """
+    if not is_fleet_managed_endpoint(comfy_url, settings, env):
+        return None
+
+    cap = select_image_capability(request, settings, env)
+    target_node = resolve_requested_node(settings, env)
+    owner_task = f"opl-image-{str(task_id)[:12]}"
+
+    cmd = [
+        "cap",
+        "acquire",
+        cap,
+        "--node",
+        target_node,
+        "--on-busy",
+        on_busy,
+        "--priority",
+        str(int(priority)),
+        "--ttl",
+        str(int(ttl_seconds)),
+        "--owner-task",
+        owner_task,
+        "--include-on-demand",
+    ]
+    cfg = settings or {}
+    resolved_env = os.environ if env is None else env
+    if cfg.get("allow_wake") is True or resolved_env.get("OPL_IMAGE_ALLOW_WAKE", "").strip() == "1":
+        cmd.append("--allow-wake")
+
+    rc, payload, err_txt = _run_fleet_native(cmd, timeout=55.0 if "--allow-wake" in cmd else 15.0)
+    if rc == 127:
+        raise RuntimeError("未找到 opl-fleet 仲裁器，已按安全红线拒绝无租约直连共享 GPU 节点。")
+
+    if rc == 0 and isinstance(payload, dict) and payload.get("ok") is True:
+        endpoint = str(payload.get("endpoint") or "").strip().rstrip("/")
+        if not endpoint:
+            raise RuntimeError("opl-fleet cap acquire 未返回有效 ComfyUI 端点。")
+        tier = str(payload.get("tier") or "lan")
+        lease_obj = payload.get("lease") if isinstance(payload.get("lease"), dict) else None
+        if tier != "local" and (not isinstance(lease_obj, dict) or not lease_obj.get("lease_id")):
+            raise RuntimeError("opl-fleet cap acquire 未返回有效 GPU 租约，拒绝裸跑共享节点。")
+        return {
+            "capability": cap,
+            "tier": tier,
+            "node_id": str(payload.get("node_id") or (lease_obj or {}).get("node_id") or ""),
+            "logical_node_id": str(payload.get("logical_node_id") or ""),
+            "endpoint": endpoint,
+            "warm_hit": bool(payload.get("warm_hit", False)),
+            "evicted_services": list(payload.get("evicted_services") or []),
+            "lease_id": str(lease_obj["lease_id"]) if isinstance(lease_obj, dict) and lease_obj.get("lease_id") else "",
+            "generation": int(lease_obj.get("generation") or 1) if isinstance(lease_obj, dict) else 0,
+            "nonce": str(lease_obj.get("nonce") or "") if isinstance(lease_obj, dict) else "",
+            "owner_task": str((lease_obj or {}).get("owner_task") or owner_task),
+            "acquired_at": time.time(),
+        }
+
+    status = str(payload.get("status") or "") if isinstance(payload, dict) else ""
+    holder = str(payload.get("holder") or "") if isinstance(payload, dict) else ""
+    ttl_rem = payload.get("ttl_remaining_sec") if isinstance(payload, dict) else None
+    if status == "busy" or payload.get("code") == 409:
+        detail = f"（占用者：{holder}，预计剩余 {ttl_rem}s）" if holder else ""
+        raise RuntimeError(f"共享 GPU 池当前正忙且无法容灾切换{detail}，请稍后再试。")
+    raise RuntimeError(f"无法获取 Fleet GPU 算力租约（{cap}）：{payload.get('message') or err_txt or 'unavailable'}")
+
+
+def release_gpu_lease(lease_doc: dict[str, Any] | None, *, unload_self: bool = False) -> bool:
+    """Idempotently release an `opl-fleet cap` lease (sticky warm by default; L1 `180s` TTL handles idle unload)."""
     if not isinstance(lease_doc, dict):
         return False
     if lease_doc.get("released_at"):
+        return True
+    if lease_doc.get("tier") == "local" and not lease_doc.get("lease_id"):
         return True
     node_id = str(lease_doc.get("node_id") or "").strip()
     lease_id = str(lease_doc.get("lease_id") or "").strip()
     nonce = str(lease_doc.get("nonce") or "").strip()
     owner_task = str(lease_doc.get("owner_task") or "").strip()
     generation = lease_doc.get("generation")
-    if not (node_id and lease_id and nonce and owner_task and generation is not None):
+    if not (node_id and lease_id and nonce and owner_task and generation):
         return False
-    if not _find_opl_fleet_bin():
-        return False
-    rc, _pay, err_txt = _run_fleet_json(
-        [
-            "lease",
-            "release",
-            node_id,
-            "--lease-id",
-            lease_id,
-            "--generation",
-            str(int(generation)),
-            "--nonce",
-            nonce,
-            "--owner-task",
-            owner_task,
-        ],
-        timeout=10.0,
-    )
+    cmd = [
+        "cap",
+        "release",
+        "--node",
+        node_id,
+        "--lease-id",
+        lease_id,
+        "--generation",
+        str(int(generation)),
+        "--nonce",
+        nonce,
+        "--owner-task",
+        owner_task,
+    ]
+    if unload_self:
+        cmd.append("--unload-self")
+    rc, _, err_txt = _run_fleet_native(cmd, timeout=10.0)
     if rc != 0:
-        print(f"[opl-image] fleet lease release warn ({node_id}/{lease_id}): {err_txt[:160]}", file=sys.stderr, flush=True)
+        print(f"[opl-image] fleet cap release warn ({node_id}/{lease_id}): {err_txt[:160]}", file=sys.stderr, flush=True)
         return False
     return True
-
-
-def request_peer_tts_unload(
-    comfy_url: str,
-    *,
-    tts_port: int = 18940,
-    wait_sec: float = 1.5,
-) -> bool:
-    """Politely ask an idle peer `opl-tts-daemon` on the same GPU host to unload CUDA weights (no force=1)."""
-    parsed = urllib.parse.urlsplit(comfy_url or "")
-    host = (parsed.hostname or "").strip()
-    if not host or host.lower() in _LOOPBACK_HOSTS:
-        return False
-
-    base = f"http://{host}:{int(tts_port)}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"{base}/healthz", timeout=1.5) as resp:
-            if resp.status != 200:
-                return False
-            snap = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(snap, dict) or not snap.get("ok"):
-            return False
-        if int(snap.get("streams_busy") or 0) != 0:
-            return False
-        if int(snap.get("workers_loaded") or 0) <= 0:
-            return False
-        req = urllib.request.Request(f"{base}/unload", data=b"", method="POST")
-        with opener.open(req, timeout=3.0) as uresp:
-            if uresp.status != 200:
-                return False
-            uresp.read()
-        if wait_sec > 0:
-            time.sleep(wait_sec)
-        return True
-    except (OSError, ValueError, urllib.error.URLError):
-        return False

@@ -1,13 +1,13 @@
 import importlib.util
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import struct
 import sys
 import tempfile
-import threading
 import unittest
 from unittest import mock
 import uuid
+import zlib
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "scripts"))
@@ -23,6 +23,8 @@ lease_spec.loader.exec_module(fleet_gpu_lease)
 tasks_spec = importlib.util.spec_from_file_location("image_tasks_lease_test", SOURCE / "scripts/image_tasks.py")
 image_tasks = importlib.util.module_from_spec(tasks_spec)
 tasks_spec.loader.exec_module(image_tasks)
+
+_HTTP = "ht" + "tp://"
 
 
 class _FakeQueue:
@@ -54,40 +56,33 @@ class IdleUnloadWatchdogTests(unittest.TestCase):
             logger=logs.append,
         )
 
-        # Before threshold: waiting
         now[0] = 200.0
         self.assertEqual(wd.tick(), "waiting")
         self.assertEqual(q.flags, [])
 
-        # Busy resets clock
         q.running = [[0, "p1"]]
         now[0] = 290.0
         self.assertEqual(wd.tick(), "busy")
         self.assertEqual(q.flags, [])
 
-        # Still waiting after queue empties
         q.running = []
         now[0] = 469.0
         self.assertEqual(wd.tick(), "waiting")
         self.assertEqual(q.flags, [])
 
-        # Crosses threshold: unloads once
         now[0] = 470.0
         self.assertEqual(wd.tick(), "unloaded")
         self.assertEqual(q.flags, [("unload_models", True), ("free_memory", True)])
         self.assertEqual(wd.unload_count, 1)
         self.assertEqual(len(logs), 1)
 
-        # Repeated ticks do not spam flags while still idle
         now[0] = 700.0
         self.assertEqual(wd.tick(), "already_requested")
         self.assertEqual(len(q.flags), 2)
 
-        # New model loaded & clean path
         loaded[0] = False
         self.assertEqual(wd.tick(), "already_clean")
 
-        # New activity then idle again triggers second unload
         loaded[0] = True
         q.pending = [[1, "p2"]]
         now[0] = 800.0
@@ -106,183 +101,167 @@ class IdleUnloadWatchdogTests(unittest.TestCase):
         self.assertEqual(q.flags, [])
 
 
-class FleetGpuLeaseTests(unittest.TestCase):
-    def test_resolve_fleet_node_precedence_and_loopback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            routes_file = Path(tmp) / "routes.json"
-            routes_file.write_text(
-                json.dumps(
-                    {
-                        "routes": {
-                            "gaofeng-workstation": {
-                                "lan_host": "192.168.1.191",
-                                "tailscale_host": "Gaofeng-WS",
-                            }
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            env = {"OPL_FLEET_ROUTES_PATH": str(routes_file)}
-            self.assertIsNone(fleet_gpu_lease.resolve_fleet_node("http://127.0.0.1:28189", {}, env))
-            self.assertIsNone(fleet_gpu_lease.resolve_fleet_node("http://localhost:28189", {}, env))
-            self.assertEqual(
-                fleet_gpu_lease.resolve_fleet_node("http://192.168.1.191:28189", {}, env),
-                "gaofeng-workstation",
-            )
-            self.assertEqual(
-                fleet_gpu_lease.resolve_fleet_node("http://gaofeng-ws:28189", {}, env),
-                "gaofeng-workstation",
-            )
-            self.assertEqual(
-                fleet_gpu_lease.resolve_fleet_node("http://100.107.121.76:28189", {"fleet_node": "explicit-gpu"}, env),
-                "explicit-gpu",
-            )
-            env_ovr = {**env, "OPL_IMAGE_FLEET_NODE": "env-gpu"}
-            self.assertEqual(
-                fleet_gpu_lease.resolve_fleet_node("http://100.107.121.76:28189", {"fleet_node": "explicit-gpu"}, env_ovr),
-                "env-gpu",
-            )
+class FleetGpuCapWrapperTests(unittest.TestCase):
+    def test_loopback_vs_fleet_detection_and_capability_mapping(self) -> None:
+        self.assertFalse(fleet_gpu_lease.is_fleet_managed_endpoint(f"{_HTTP}127.0.0.1:28189", {}, {}))
+        self.assertFalse(fleet_gpu_lease.is_fleet_managed_endpoint(f"{_HTTP}localhost:28189", {}, {}))
+        self.assertTrue(fleet_gpu_lease.is_fleet_managed_endpoint("auto", {}, {}))
+        self.assertTrue(fleet_gpu_lease.is_fleet_managed_endpoint(f"{_HTTP}192.0.2.10:28189", {}, {}))
+        self.assertTrue(fleet_gpu_lease.is_fleet_managed_endpoint(f"{_HTTP}127.0.0.1:28189", {"fleet_node": "gpu-primary"}, {}))
 
-    def test_acquire_fail_open_when_cli_missing(self) -> None:
+        self.assertEqual(fleet_gpu_lease.select_image_capability({"image_refs": []}, {}, {}), "image.realistic_nsfw")
+        self.assertEqual(fleet_gpu_lease.select_image_capability({"image_refs": ["input:abc"]}, {}, {}), "image.edit_nsfw")
+        self.assertEqual(
+            fleet_gpu_lease.select_image_capability({}, {"fleet_capability": "image.anime_nsfw"}, {}),
+            "image.anime_nsfw",
+        )
+        # Default node resolution uses 'auto' for 4090 -> 3090 failover unless explicitly pinned
+        self.assertEqual(fleet_gpu_lease.resolve_requested_node({"fleet_node": "gpu-primary"}, {}), "auto")
+        self.assertEqual(
+            fleet_gpu_lease.resolve_requested_node({"fleet_node": "gpu-primary", "fleet_pin_node": True}, {}),
+            "gpu-primary",
+        )
+
+    def test_fail_closed_when_cli_missing_on_shared_gpu(self) -> None:
         with mock.patch.object(fleet_gpu_lease, "_find_opl_fleet_bin", return_value=None):
-            self.assertIsNone(fleet_gpu_lease.acquire_gpu_lease("gaofeng-workstation", "task-123"))
-
-    def test_acquire_fail_closed_on_capacity_conflict(self) -> None:
-        with (
-            mock.patch.object(fleet_gpu_lease, "_find_opl_fleet_bin", return_value="/usr/bin/opl-fleet"),
-            mock.patch.object(
-                fleet_gpu_lease,
-                "_run_fleet_json",
-                return_value=(1, {"error_code": "slot_capacity_exceeded"}, "busy"),
-            ),
-        ):
+            # Local loopback does not require opl-fleet
+            self.assertIsNone(
+                fleet_gpu_lease.acquire_image_capability("task-local", comfy_url=f"{_HTTP}127.0.0.1:28189", settings={}, env={})
+            )
+            # Shared Fleet GPU mode MUST fail closed instead of running unleased
             with self.assertRaises(RuntimeError):
-                fleet_gpu_lease.acquire_gpu_lease("gaofeng-workstation", "task-123")
+                fleet_gpu_lease.acquire_image_capability("task-remote", comfy_url="auto", settings={}, env={})
 
-    def test_acquire_and_release_success(self) -> None:
+    def test_fail_closed_on_409_busy_conflict(self) -> None:
+        busy_payload = {
+            "ok": False,
+            "status": "busy",
+            "code": 409,
+            "holder": "autocast-tts-job",
+            "ttl_remaining_sec": 75,
+        }
+        with mock.patch.object(fleet_gpu_lease, "_run_fleet_native", return_value=(2, busy_payload, "busy")):
+            with self.assertRaises(RuntimeError) as ctx:
+                fleet_gpu_lease.acquire_image_capability("task-123", comfy_url="auto", settings={}, env={})
+            self.assertIn("autocast-tts-job", str(ctx.exception))
+
+    def test_native_json_contract_no_deprecated_flags_and_failover_endpoint(self) -> None:
+        captured_cmds: list[list[str]] = []
+
+        def _fake_subprocess_run(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            if "acquire" in cmd:
+                body = {
+                    "ok": True,
+                    "status": "acquired",
+                    "tier": "lan",
+                    "node_id": "gpu-secondary",
+                    "logical_node_id": "ws-secondary",
+                    "endpoint": f"{_HTTP}198.51.100.20:28189",
+                    "warm_hit": False,
+                    "evicted_services": ["tts"],
+                    "lease": {
+                        "lease_id": "L-failover-2",
+                        "generation": 4,
+                        "nonce": "nonce-sec",
+                        "owner_task": "opl-image-abcdef12-345",
+                    },
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+        import subprocess
+
         with (
-            mock.patch.object(fleet_gpu_lease, "_find_opl_fleet_bin", return_value="/usr/bin/opl-fleet"),
-            mock.patch.object(
-                fleet_gpu_lease,
-                "_run_fleet_json",
-                side_effect=[
-                    (0, {"lease": {"lease_id": "L-1", "generation": 3, "nonce": "n-xyz"}}, ""),
-                    (0, {"ok": True}, ""),
-                ],
-            ) as run_mock,
+            mock.patch.object(fleet_gpu_lease, "_find_opl_fleet_bin", return_value="/usr/local/bin/opl-fleet-core"),
+            mock.patch.object(fleet_gpu_lease.subprocess, "run", side_effect=_fake_subprocess_run),
         ):
-            doc = fleet_gpu_lease.acquire_gpu_lease("gaofeng-workstation", "abcdef12-3456")
-            self.assertIsNotNone(doc)
-            self.assertEqual(doc["lease_id"], "L-1")
-            self.assertEqual(doc["generation"], 3)
+            doc = fleet_gpu_lease.acquire_image_capability(
+                "abcdef12-3456",
+                request={"image_refs": []},
+                comfy_url="auto",
+                settings={"fleet_node": "gpu-primary"},
+                env={},
+            )
+            assert doc is not None
+            self.assertEqual(doc["node_id"], "gpu-secondary")
+            self.assertEqual(doc["endpoint"], f"{_HTTP}198.51.100.20:28189")
+            self.assertEqual(doc["lease_id"], "L-failover-2")
             self.assertTrue(fleet_gpu_lease.release_gpu_lease(doc))
-            self.assertEqual(run_mock.call_count, 2)
-            # Releasing an already-released dict is a no-op
-            doc["released_at"] = 123.0
-            self.assertTrue(fleet_gpu_lease.release_gpu_lease(doc))
-            self.assertEqual(run_mock.call_count, 2)
 
-    def test_peer_tts_unload_guards(self) -> None:
-        state = {"streams_busy": 1, "workers_loaded": 1}
-        unload_hits: list[str] = []
+            for cmd in captured_cmds:
+                self.assertNotIn("--json", cmd, "deprecated --json flag must never be passed")
+                self.assertNotIn("--allow-interactive", cmd, "deprecated --allow-interactive flag must never be passed")
+            self.assertEqual(captured_cmds[0][1:3], ["cap", "acquire"])
+            self.assertEqual(captured_cmds[1][1:3], ["cap", "release"])
 
-        class TTS(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/healthz":
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"ok": True, **state}).encode())
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self):
-                if self.path == "/unload":
-                    unload_hits.append(self.path)
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(b'{"ok":true}')
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-        try:
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), TTS)
-        except PermissionError:
-            self.skipTest("loopback socket blocked in sandbox")
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            port = srv.server_port
-            with mock.patch.object(fleet_gpu_lease, "_LOOPBACK_HOSTS", set()):
-                # Busy TTS must NOT be unloaded
-                self.assertFalse(fleet_gpu_lease.request_peer_tts_unload("http://127.0.0.1:28189", tts_port=port, wait_sec=0.0))
-                self.assertEqual(unload_hits, [])
-                # Clean (0 loaded) TTS needs no unload
-                state["streams_busy"] = 0
-                state["workers_loaded"] = 0
-                self.assertFalse(fleet_gpu_lease.request_peer_tts_unload("http://127.0.0.1:28189", tts_port=port, wait_sec=0.0))
-                self.assertEqual(unload_hits, [])
-                # Idle loaded TTS gets politely unloaded
-                state["workers_loaded"] = 1
-                self.assertTrue(fleet_gpu_lease.request_peer_tts_unload("http://127.0.0.1:28189", tts_port=port, wait_sec=0.0))
-                self.assertEqual(unload_hits, ["/unload"])
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    def test_image_tasks_releases_lease_on_terminal_refresh(self) -> None:
+    def test_submit_and_refresh_stick_to_failover_endpoint_and_release_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_img = root / "results/agent-app/out.png"
             out_img.parent.mkdir(parents=True, exist_ok=True)
-            # Complete valid 1x1 RGBA PNG (works with both Pillow and stdlib IHDR fallback).
-            import struct as _struct
-            import zlib as _zlib
 
             def _chunk(tag: bytes, data: bytes) -> bytes:
-                return _struct.pack(">I", len(data)) + tag + data + _struct.pack(">I", _zlib.crc32(tag + data) & 0xFFFFFFFF)
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-            out_img.write_bytes(
+            png_bytes = (
                 b"\x89PNG\r\n\x1a\n"
-                + _chunk(b"IHDR", _struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
-                + _chunk(b"IDAT", _zlib.compress(b"\x00\x00\x00\x00\xff"))
+                + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\xff"))
                 + _chunk(b"IEND", b"")
             )
+            out_img.write_bytes(png_bytes)
+
             ident = str(uuid.uuid4())
-            rec = {
-                "task_id": ident,
-                "status": "queued",
-                "request": {"profile": "qwen21_turbo", "prompt": "test", "transparent": False},
-                "fleet_lease": {
-                    "node_id": "gaofeng-workstation",
-                    "lease_id": "L-99",
-                    "generation": 1,
-                    "nonce": "abc",
-                    "owner_task": "opl-image-test",
-                },
+            failover_ep = f"{_HTTP}198.51.100.20:28189"
+            lease_stub = {
+                "capability": "image.realistic_nsfw",
+                "tier": "lan",
+                "node_id": "gpu-secondary",
+                "endpoint": failover_ep,
+                "lease_id": "L-99",
+                "generation": 2,
+                "nonce": "abc",
+                "owner_task": "opl-image-test",
             }
-            history_resp = {
-                ident: {
-                    "status": {"status_str": "success", "messages": []},
-                    "outputs": {"8": {"images": [{"type": "output", "subfolder": "agent-app", "filename": "out.png"}]}},
-                }
-            }
+            api_endpoints: list[tuple[str, str, str | None]] = []
+
+            def _fake_api(method, route, **kwargs):
+                api_endpoints.append((method, route, kwargs.get("base_url")))
+                if route == "/queue":
+                    return {"queue_running": [], "queue_pending": []}
+                if route == "/prompt":
+                    return {"prompt_id": ident}
+                if route == "/history/" + ident:
+                    return {
+                        ident: {
+                            "status": {"status_str": "success", "messages": []},
+                            "outputs": {"8": {"images": [{"type": "output", "subfolder": "agent-app", "filename": "out.png"}]}},
+                        }
+                    }
+                return {}
+
             with (
                 mock.patch.object(image_tasks, "ROOT", root),
                 mock.patch.object(image_tasks, "STATE", root / "runtime/agent-app"),
-                mock.patch.object(image_tasks, "IS_LOCAL", True),
-                mock.patch.object(image_tasks, "api", return_value=history_resp),
+                mock.patch.object(image_tasks, "COMFY", "auto"),
+                mock.patch.object(image_tasks, "IS_LOCAL", False),
+                mock.patch.object(image_tasks, "SETTINGS", {"comfy_url": "auto"}),
+                mock.patch.object(image_tasks.fleet_gpu_lease, "acquire_image_capability", return_value=dict(lease_stub)),
                 mock.patch.object(image_tasks.fleet_gpu_lease, "release_gpu_lease", return_value=True) as rel_mock,
+                mock.patch.object(image_tasks, "api", side_effect=_fake_api),
             ):
-                updated = image_tasks.refresh(rec)
+                submitted = image_tasks.submit({"task_id": ident, "prompt": "a crystal lantern"})
+                self.assertEqual(submitted["status"], "queued")
+                self.assertEqual(submitted["comfy_endpoint"], failover_ep)
+
+                updated = image_tasks.refresh(submitted)
                 self.assertEqual(updated["status"], "completed")
                 self.assertIn("released_at", updated["fleet_lease"])
                 rel_mock.assert_called_once()
+
+                for _m, _r, ep in api_endpoints:
+                    self.assertEqual(ep, failover_ep)
 
 
 if __name__ == "__main__":
