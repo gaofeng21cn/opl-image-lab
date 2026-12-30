@@ -65,7 +65,7 @@ cd miniapp && npm ci && npm run build && npm test
 Set `OPL_IMAGE_COMFY_URL=auto` (or `"comfy_url": "auto"` in workspace `settings.json`) to route inference dynamically through OPL Fleet (`opl-fleet cap acquire/release image.*`), with automatic primary-to-secondary GPU failover, warm-model affinity, and cooperative idle peer eviction.
 
 - **Idle VRAM auto-unload (`custom_nodes/opl_idle_unload`)**: Set `OPL_COMFY_IDLE_UNLOAD_SEC=180` (default `180`, `<= 0` disables) on shared ComfyUI nodes so idle model weights automatically unload via `unload_models` + `free_memory` without stopping the server. Monitor via `GET /opl-idle-unload/status`.
-- **Unified OPL Fleet GPU capability lease**: Remote submissions call `opl-fleet cap acquire image.*` (native JSON, `--on-busy failover`, fail-closed on shared GPU capacity conflicts so shared CUDA nodes never run unleased), bind the returned dynamic ComfyUI endpoint to the task record, and release the lease automatically via `opl-fleet cap release` when the task reaches a terminal state.
+- **Unified OPL Fleet GPU capability lease**: Remote submissions call `opl-fleet cap acquire image.*` (native JSON, default `--on-busy wait --wait-timeout 45 --allow-wake` to trigger cooperative multi-GPU scale-down and wake sleeping peer cards, falling back to local Mac MPS only when permitted or failing closed with holder and remaining TTL so shared CUDA nodes never run unleased), bind the returned dynamic ComfyUI endpoint to the task record, and release the lease automatically via `opl-fleet cap release` when the task reaches a terminal state.
 
 ## Runtime behavior
 

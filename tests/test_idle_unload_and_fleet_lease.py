@@ -193,7 +193,76 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
                 self.assertNotIn("--json", cmd, "deprecated --json flag must never be passed")
                 self.assertNotIn("--allow-interactive", cmd, "deprecated --allow-interactive flag must never be passed")
             self.assertEqual(captured_cmds[0][1:3], ["cap", "acquire"])
+            self.assertIn("--on-busy", captured_cmds[0])
+            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--on-busy") + 1], "wait")
+            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--wait-timeout") + 1], "45")
+            self.assertIn("--allow-wake", captured_cmds[0])
             self.assertEqual(captured_cmds[1][1:3], ["cap", "release"])
+
+    def test_p4_3_wait_timeout_falls_back_to_local_mps_only_when_allowed_else_human_error(self) -> None:
+        calls: list[list[str]] = []
+
+        def _fake_fleet_local_allowed(args, *, timeout=15.0):
+            calls.append(list(args))
+            if "--on-busy" in args and args[args.index("--on-busy") + 1] == "wait":
+                self.assertGreaterEqual(timeout, 60.0)
+                return (
+                    2,
+                    {
+                        "ok": False,
+                        "status": "busy",
+                        "code": 409,
+                        "holder": "autocast-tts-dual",
+                        "ttl_remaining_sec": 28,
+                        "local_fallback_allowed": True,
+                    },
+                    "busy",
+                )
+            return (
+                0,
+                {
+                    "ok": True,
+                    "tier": "local",
+                    "node_id": "local-mac",
+                    "endpoint": f"{_HTTP}127.0.0.1:28189",
+                    "lease": None,
+                },
+                "",
+            )
+
+        with mock.patch.object(fleet_gpu_lease, "_run_fleet_native", side_effect=_fake_fleet_local_allowed):
+            fb_doc = fleet_gpu_lease.acquire_image_capability(
+                "task-mps-fb",
+                comfy_url="auto",
+                settings={"fleet_capability": "image.anime_nsfw"},
+                env={},
+            )
+            assert fb_doc is not None
+            self.assertEqual(fb_doc["tier"], "local")
+            self.assertEqual(fb_doc["endpoint"], f"{_HTTP}127.0.0.1:28189")
+            self.assertEqual(len(calls), 2)
+
+        with mock.patch.object(
+            fleet_gpu_lease,
+            "_run_fleet_native",
+            return_value=(
+                2,
+                {
+                    "ok": False,
+                    "status": "busy",
+                    "code": 409,
+                    "holder": "autocast-tts-pinned",
+                    "ttl_remaining_sec": 42,
+                    "local_fallback_allowed": False,
+                },
+                "busy",
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                fleet_gpu_lease.acquire_image_capability("task-no-mps", comfy_url="auto", settings={}, env={})
+            self.assertIn("autocast-tts-pinned", str(ctx.exception))
+            self.assertIn("42s", str(ctx.exception))
+            self.assertIn("45s", str(ctx.exception))
 
     def test_submit_and_refresh_stick_to_failover_endpoint_and_release_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

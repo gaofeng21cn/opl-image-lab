@@ -95,6 +95,10 @@ def resolve_requested_node(
 
 
 def _run_fleet_native(args: list[str], *, timeout: float = 15.0) -> tuple[int, dict[str, Any], str]:
+    for token in args:
+        flag = token.split("=", 1)[0]
+        if flag in {"--json", "--allow-interactive"}:
+            raise ValueError(f"Deprecated opl-fleet option is forbidden: {flag}")
     fleet_bin = _find_opl_fleet_bin()
     if not fleet_bin:
         return 127, {}, "opl_fleet_missing"
@@ -137,6 +141,35 @@ def resolve_active_comfy_endpoint(
     return None
 
 
+def _parse_acquired_lease_payload(
+    payload: dict[str, Any],
+    *,
+    cap: str,
+    owner_task: str,
+) -> dict[str, Any]:
+    endpoint = str(payload.get("endpoint") or "").strip().rstrip("/")
+    if not endpoint:
+        raise RuntimeError("opl-fleet cap acquire 未返回有效 ComfyUI 端点。")
+    tier = str(payload.get("tier") or "lan")
+    lease_obj = payload.get("lease") if isinstance(payload.get("lease"), dict) else None
+    if tier != "local" and (not isinstance(lease_obj, dict) or not lease_obj.get("lease_id")):
+        raise RuntimeError("opl-fleet cap acquire 未返回有效 GPU 租约，拒绝裸跑共享节点。")
+    return {
+        "capability": cap,
+        "tier": tier,
+        "node_id": str(payload.get("node_id") or (lease_obj or {}).get("node_id") or ""),
+        "logical_node_id": str(payload.get("logical_node_id") or ""),
+        "endpoint": endpoint,
+        "warm_hit": bool(payload.get("warm_hit", False)),
+        "evicted_services": list(payload.get("evicted_services") or []),
+        "lease_id": str(lease_obj["lease_id"]) if isinstance(lease_obj, dict) and lease_obj.get("lease_id") else "",
+        "generation": int(lease_obj.get("generation") or 1) if isinstance(lease_obj, dict) else 0,
+        "nonce": str(lease_obj.get("nonce") or "") if isinstance(lease_obj, dict) else "",
+        "owner_task": str((lease_obj or {}).get("owner_task") or owner_task),
+        "acquired_at": time.time(),
+    }
+
+
 def acquire_image_capability(
     task_id: str,
     *,
@@ -146,20 +179,45 @@ def acquire_image_capability(
     env: dict[str, str] | None = None,
     ttl_seconds: int = 300,
     priority: int = 850,
-    on_busy: str = "failover",
+    on_busy: str = "wait",
+    wait_timeout_sec: int = 45,
+    allow_wake: bool | None = None,
 ) -> dict[str, Any] | None:
     """Acquire an `image.*` capability lease & dynamic ComfyUI endpoint via `opl-fleet cap acquire`.
 
-    Fail-Closed for shared Fleet GPU execution: if `opl-fleet` is missing, all CUDA nodes are busy,
-    or no eligible GPU is online, raises `RuntimeError` rather than running unleased on a shared node.
-    Returns `None` only when operating against an explicitly local loopback ComfyUI instance.
+    SSOT v2.2 (`P4-3`): Defaults to `on_busy="wait"` (`--wait-timeout 45 --allow-wake`) so foreground
+    image requests register a `gpu_demand.json` ticket that triggers background multi-GPU services
+    (such as AutoCast TTS) to scale down `2 -> 1` and unload VRAM within seconds while concurrently
+    waking sleeping peer GPUs. Falls back to Tier 0 local Mac MPS after `45s` only if permitted by the
+    capability manifest, otherwise fails closed with a human-readable holder + remaining TTL message.
     """
     if not is_fleet_managed_endpoint(comfy_url, settings, env):
         return None
 
+    cfg = settings or {}
+    resolved_env = os.environ if env is None else env
     cap = select_image_capability(request, settings, env)
     target_node = resolve_requested_node(settings, env)
     owner_task = f"opl-image-{str(task_id)[:12]}"
+
+    eff_on_busy = (
+        resolved_env.get("OPL_IMAGE_FLEET_ON_BUSY", "").strip()
+        or str(cfg.get("on_busy") or on_busy or "wait").strip()
+    )
+    if eff_on_busy not in {"wait", "failover", "reject"}:
+        eff_on_busy = "wait"
+
+    raw_wait = resolved_env.get("OPL_IMAGE_WAIT_TIMEOUT_SEC", "").strip() or cfg.get("wait_timeout_sec")
+    eff_wait = max(1, min(60, int(raw_wait if raw_wait is not None and str(raw_wait).strip() else wait_timeout_sec)))
+
+    if allow_wake is not None:
+        eff_wake = bool(allow_wake)
+    elif resolved_env.get("OPL_IMAGE_ALLOW_WAKE", "").strip() in {"0", "false", "no"}:
+        eff_wake = False
+    elif cfg.get("allow_wake") is False:
+        eff_wake = False
+    else:
+        eff_wake = True
 
     cmd = [
         "cap",
@@ -168,7 +226,7 @@ def acquire_image_capability(
         "--node",
         target_node,
         "--on-busy",
-        on_busy,
+        eff_on_busy,
         "--priority",
         str(int(priority)),
         "--ttl",
@@ -177,45 +235,56 @@ def acquire_image_capability(
         owner_task,
         "--include-on-demand",
     ]
-    cfg = settings or {}
-    resolved_env = os.environ if env is None else env
-    if cfg.get("allow_wake") is True or resolved_env.get("OPL_IMAGE_ALLOW_WAKE", "").strip() == "1":
+    if eff_on_busy == "wait":
+        cmd.extend(["--wait-timeout", str(eff_wait)])
+    if eff_wake:
         cmd.append("--allow-wake")
 
-    rc, payload, err_txt = _run_fleet_native(cmd, timeout=55.0 if "--allow-wake" in cmd else 15.0)
+    if eff_on_busy == "wait":
+        call_timeout = float(max(eff_wait + 15, 65))
+    elif eff_wake:
+        call_timeout = 55.0
+    else:
+        call_timeout = 15.0
+
+    rc, payload, err_txt = _run_fleet_native(cmd, timeout=call_timeout)
     if rc == 127:
         raise RuntimeError("未找到 opl-fleet 仲裁器，已按安全红线拒绝无租约直连共享 GPU 节点。")
 
     if rc == 0 and isinstance(payload, dict) and payload.get("ok") is True:
-        endpoint = str(payload.get("endpoint") or "").strip().rstrip("/")
-        if not endpoint:
-            raise RuntimeError("opl-fleet cap acquire 未返回有效 ComfyUI 端点。")
-        tier = str(payload.get("tier") or "lan")
-        lease_obj = payload.get("lease") if isinstance(payload.get("lease"), dict) else None
-        if tier != "local" and (not isinstance(lease_obj, dict) or not lease_obj.get("lease_id")):
-            raise RuntimeError("opl-fleet cap acquire 未返回有效 GPU 租约，拒绝裸跑共享节点。")
-        return {
-            "capability": cap,
-            "tier": tier,
-            "node_id": str(payload.get("node_id") or (lease_obj or {}).get("node_id") or ""),
-            "logical_node_id": str(payload.get("logical_node_id") or ""),
-            "endpoint": endpoint,
-            "warm_hit": bool(payload.get("warm_hit", False)),
-            "evicted_services": list(payload.get("evicted_services") or []),
-            "lease_id": str(lease_obj["lease_id"]) if isinstance(lease_obj, dict) and lease_obj.get("lease_id") else "",
-            "generation": int(lease_obj.get("generation") or 1) if isinstance(lease_obj, dict) else 0,
-            "nonce": str(lease_obj.get("nonce") or "") if isinstance(lease_obj, dict) else "",
-            "owner_task": str((lease_obj or {}).get("owner_task") or owner_task),
-            "acquired_at": time.time(),
-        }
+        return _parse_acquired_lease_payload(payload, cap=cap, owner_task=owner_task)
+
+    # If bounded 45s wait timed out and the capability manifest explicitly allows Tier 0 local Mac MPS fallback,
+    # probe Tier 0 once via `--on-busy failover` before surfacing a fail-closed busy message.
+    if eff_on_busy == "wait" and isinstance(payload, dict) and payload.get("local_fallback_allowed") is True:
+        fb_cmd = [
+            "cap",
+            "acquire",
+            cap,
+            "--node",
+            target_node,
+            "--on-busy",
+            "failover",
+            "--priority",
+            str(int(priority)),
+            "--ttl",
+            str(int(ttl_seconds)),
+            "--owner-task",
+            owner_task,
+            "--include-on-demand",
+        ]
+        fb_rc, fb_pay, _ = _run_fleet_native(fb_cmd, timeout=6.0)
+        if fb_rc == 0 and isinstance(fb_pay, dict) and fb_pay.get("ok") is True:
+            return _parse_acquired_lease_payload(fb_pay, cap=cap, owner_task=owner_task)
 
     status = str(payload.get("status") or "") if isinstance(payload, dict) else ""
     holder = str(payload.get("holder") or "") if isinstance(payload, dict) else ""
     ttl_rem = payload.get("ttl_remaining_sec") if isinstance(payload, dict) else None
-    if status == "busy" or payload.get("code") == 409:
+    if status == "busy" or (isinstance(payload, dict) and payload.get("code") == 409):
         detail = f"（占用者：{holder}，预计剩余 {ttl_rem}s）" if holder else ""
-        raise RuntimeError(f"共享 GPU 池当前正忙且无法容灾切换{detail}，请稍后再试。")
-    raise RuntimeError(f"无法获取 Fleet GPU 算力租约（{cap}）：{payload.get('message') or err_txt or 'unavailable'}")
+        wait_note = f"在等待 {eff_wait}s 自动避让后仍正忙" if eff_on_busy == "wait" else "当前正忙且无法容灾切换"
+        raise RuntimeError(f"共享 GPU 池{wait_note}{detail}，请稍后再试。")
+    raise RuntimeError(f"无法获取 Fleet GPU 算力租约（{cap}）：{(payload.get('message') if isinstance(payload, dict) else None) or err_txt or 'unavailable'}")
 
 
 def release_gpu_lease(lease_doc: dict[str, Any] | None, *, unload_self: bool = False) -> bool:

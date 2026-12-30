@@ -65,7 +65,7 @@ cd miniapp && npm ci && npm run build && npm test
 通过环境变量 `OPL_IMAGE_COMFY_URL=auto` 或工作区 `settings.json` 中的 `"comfy_url": "auto"` 统一委托 OPL Fleet（`opl-fleet cap acquire/release image.*`）动态选卡，原生支持主副卡自动容灾、热模亲和路由与空闲对端协作卸载；参考图通过 `/upload/image` 自动上传，成图通过 `/view` 拉回本机 `results/`。
 
 - **空闲显存自动卸载（`custom_nodes/opl_idle_unload`）**：在共享 ComfyUI 节点设置 `OPL_COMFY_IDLE_UNLOAD_SEC=180`（默认 `180` 秒，`<= 0` 关闭）作为 L1 兜底，队列连续空闲后自动触发 `unload_models` + `free_memory` 释放显存与模型内存，不中断服务端口；可通过 `GET /opl-idle-unload/status` 查看状态。
-- **统一 OPL Fleet 能力租约**：远端生图提交前通过 `opl-fleet cap acquire image.*`（原生 JSON、`--on-busy failover`，共享节点容量冲突或无租约严格 Fail-Closed 拦截，绝不无租约裸跑共享 GPU）获取动态端点并绑定至任务记录，任务进入终态自动调用 `opl-fleet cap release` 释放租约。
+- **统一 OPL Fleet 能力租约**：远端生图提交前通过 `opl-fleet cap acquire image.*`（原生 JSON、默认 `--on-busy wait --wait-timeout 45 --allow-wake` 触发多卡后台服务弹性缩容并并发唤醒休眠卡，超时后仅在能力允许时回落本机 MPS，否则严格 Fail-Closed 返回占用者与剩余 TTL，绝不无租约裸跑共享 GPU）获取动态端点并绑定至任务记录，任务进入终态自动调用 `opl-fleet cap release` 释放租约。
 
 ## 运行行为
 
