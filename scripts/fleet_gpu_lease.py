@@ -180,16 +180,14 @@ def acquire_image_capability(
     ttl_seconds: int = 300,
     priority: int = 850,
     on_busy: str = "wait",
-    wait_timeout_sec: int = 45,
+    wait_timeout_sec: int | None = None,
     allow_wake: bool | None = None,
 ) -> dict[str, Any] | None:
     """Acquire an `image.*` capability lease & dynamic ComfyUI endpoint via `opl-fleet cap acquire`.
 
-    SSOT v2.2 (`P4-3`): Defaults to `on_busy="wait"` (`--wait-timeout 45 --allow-wake`) so foreground
-    image requests register a `gpu_demand.json` ticket that triggers background multi-GPU services
-    (such as AutoCast TTS) to scale down `2 -> 1` and unload VRAM within seconds while concurrently
-    waking sleeping peer GPUs. Falls back to Tier 0 local Mac MPS after `45s` only if permitted by the
-    capability manifest, otherwise fails closed with a human-readable holder + remaining TTL message.
+    SSOT v2.3 (`P5-4`): Defaults to `on_busy="wait"` (`--wait-timeout 90 --allow-wake` when wake is active,
+    `45s` when wake is disabled; clamped up to `180s`) and passes `--owner-pid <os.getpid()>` for crash-safe
+    same-host dead-PID reaping.
     """
     if not is_fleet_managed_endpoint(comfy_url, settings, env):
         return None
@@ -207,9 +205,6 @@ def acquire_image_capability(
     if eff_on_busy not in {"wait", "failover", "reject"}:
         eff_on_busy = "wait"
 
-    raw_wait = resolved_env.get("OPL_IMAGE_WAIT_TIMEOUT_SEC", "").strip() or cfg.get("wait_timeout_sec")
-    eff_wait = max(1, min(60, int(raw_wait if raw_wait is not None and str(raw_wait).strip() else wait_timeout_sec)))
-
     if allow_wake is not None:
         eff_wake = bool(allow_wake)
     elif resolved_env.get("OPL_IMAGE_ALLOW_WAKE", "").strip() in {"0", "false", "no"}:
@@ -218,6 +213,13 @@ def acquire_image_capability(
         eff_wake = False
     else:
         eff_wake = True
+
+    default_wait = 90 if eff_wake else 45
+    raw_wait = resolved_env.get("OPL_IMAGE_WAIT_TIMEOUT_SEC", "").strip() or cfg.get("wait_timeout_sec")
+    chosen_wait = raw_wait if (raw_wait is not None and str(raw_wait).strip()) else (
+        wait_timeout_sec if wait_timeout_sec is not None else default_wait
+    )
+    eff_wait = max(1, min(180, int(chosen_wait)))
 
     cmd = [
         "cap",
@@ -233,6 +235,8 @@ def acquire_image_capability(
         str(int(ttl_seconds)),
         "--owner-task",
         owner_task,
+        "--owner-pid",
+        str(os.getpid()),
         "--include-on-demand",
     ]
     if eff_on_busy == "wait":
@@ -241,9 +245,9 @@ def acquire_image_capability(
         cmd.append("--allow-wake")
 
     if eff_on_busy == "wait":
-        call_timeout = float(max(eff_wait + 15, 65))
+        call_timeout = float(max(eff_wait + 20, 110 if eff_wake else 65))
     elif eff_wake:
-        call_timeout = 55.0
+        call_timeout = 110.0
     else:
         call_timeout = 15.0
 
@@ -254,7 +258,7 @@ def acquire_image_capability(
     if rc == 0 and isinstance(payload, dict) and payload.get("ok") is True:
         return _parse_acquired_lease_payload(payload, cap=cap, owner_task=owner_task)
 
-    # If bounded 45s wait timed out and the capability manifest explicitly allows Tier 0 local Mac MPS fallback,
+    # If bounded wait timed out and the capability manifest explicitly allows Tier 0 local Mac MPS fallback,
     # probe Tier 0 once via `--on-busy failover` before surfacing a fail-closed busy message.
     if eff_on_busy == "wait" and isinstance(payload, dict) and payload.get("local_fallback_allowed") is True:
         fb_cmd = [
@@ -271,6 +275,8 @@ def acquire_image_capability(
             str(int(ttl_seconds)),
             "--owner-task",
             owner_task,
+            "--owner-pid",
+            str(os.getpid()),
             "--include-on-demand",
         ]
         fb_rc, fb_pay, _ = _run_fleet_native(fb_cmd, timeout=6.0)

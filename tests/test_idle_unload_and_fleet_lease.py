@@ -192,10 +192,14 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
             for cmd in captured_cmds:
                 self.assertNotIn("--json", cmd, "deprecated --json flag must never be passed")
                 self.assertNotIn("--allow-interactive", cmd, "deprecated --allow-interactive flag must never be passed")
+            import os
+
             self.assertEqual(captured_cmds[0][1:3], ["cap", "acquire"])
             self.assertIn("--on-busy", captured_cmds[0])
             self.assertEqual(captured_cmds[0][captured_cmds[0].index("--on-busy") + 1], "wait")
-            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--wait-timeout") + 1], "45")
+            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--wait-timeout") + 1], "90")
+            self.assertIn("--owner-pid", captured_cmds[0])
+            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--owner-pid") + 1], str(os.getpid()))
             self.assertIn("--allow-wake", captured_cmds[0])
             self.assertEqual(captured_cmds[1][1:3], ["cap", "release"])
 
@@ -262,7 +266,11 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
                 fleet_gpu_lease.acquire_image_capability("task-no-mps", comfy_url="auto", settings={}, env={})
             self.assertIn("autocast-tts-pinned", str(ctx.exception))
             self.assertIn("42s", str(ctx.exception))
-            self.assertIn("45s", str(ctx.exception))
+            self.assertIn("90s", str(ctx.exception))
+
+            with self.assertRaises(RuntimeError) as ctx_nowake:
+                fleet_gpu_lease.acquire_image_capability("task-nowake", comfy_url="auto", settings={}, env={}, allow_wake=False)
+            self.assertIn("45s", str(ctx_nowake.exception))
 
     def test_submit_and_refresh_stick_to_failover_endpoint_and_release_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
