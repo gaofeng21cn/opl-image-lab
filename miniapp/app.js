@@ -16,6 +16,8 @@ const state = {
   refs: [],
   task: null,
   view: 'result',
+  loupe: false,
+  curtainPct: 50,
   busy: false,
   selection: 0,
   original: null,
@@ -116,15 +118,35 @@ function render() {
   $('stop').hidden = state.remote;
   syncProfileControls();
   renderRefs();
-  const originalVisible = Boolean(state.original && (state.view !== 'result' || !state.output));
+  const canCompare = Boolean(state.original && state.output);
+  if (state.view === 'curtain' && !canCompare) state.view = state.output ? 'result' : 'original';
+  const isCurtain = state.view === 'curtain' && canCompare;
+  const originalVisible = !isCurtain && Boolean(state.original && (state.view !== 'result' || !state.output));
   $('original-figure').hidden = !originalVisible;
-  $('result-figure').hidden = !state.output || state.view === 'original';
-  if (state.original) $('original').src = state.original.data_uri;
-  if (state.output) $('result').src = state.output.data_uri;
-  $('empty-preview').hidden = Boolean(state.original || state.output);
-  for (const view of ['result', 'original', 'compare']) $('show-' + view).setAttribute('aria-pressed', String(view === state.view));
+  $('result-figure').hidden = isCurtain || !state.output || state.view === 'original';
+  $('curtain-stage').hidden = !isCurtain;
+  if (state.original) {
+    $('original').src = state.original.data_uri;
+    $('curtain-before').src = state.original.data_uri;
+  }
+  if (state.output) {
+    $('result').src = state.output.data_uri;
+    $('curtain-after').src = state.output.data_uri;
+  }
+  $('curtain-after').style.clipPath = `inset(0 0 0 ${state.curtainPct}%)`;
+  $('curtain-divider').style.left = `${state.curtainPct}%`;
+  $('curtain-slider').value = String(state.curtainPct);
+  $('curtain-pct').textContent = `${Math.round(state.curtainPct)}%`;
+  const hasAnyImage = Boolean(state.original || state.output);
+  if (!hasAnyImage) state.loupe = false;
+  $('preview').classList.toggle('is-loupe', Boolean(state.loupe && !isCurtain));
+  $('toggle-loupe').disabled = !hasAnyImage || isCurtain;
+  $('toggle-loupe').setAttribute('aria-pressed', String(Boolean(state.loupe && !isCurtain)));
+  $('empty-preview').hidden = hasAnyImage;
+  for (const view of ['result', 'original', 'compare', 'curtain']) $('show-' + view).setAttribute('aria-pressed', String(view === state.view));
   $('show-original').disabled = !state.original;
-  $('show-compare').disabled = !state.original || !state.output;
+  $('show-compare').disabled = !canCompare;
+  $('show-curtain').disabled = !canCompare;
   const task = state.task;
   const idleCopy = state.remote ? '已连接远端推理节点，原图与生成结果保存在本机工作区。' : '图片与指令在本机处理。';
   $('task-status').textContent = task
@@ -307,8 +329,24 @@ bind('history-toggle', async () => { $('history').hidden = !$('history').hidden;
 bind('refresh-history', history);
 bind('url-toggle', () => { $('url-row').hidden = !$('url-row').hidden; if (!$('url-row').hidden) $('image-url').focus(); });
 bind('import-url', () => importUrl($('image-url').value.trim()));
-bind('clear-input', async () => { ++state.selection; state.refs = []; state.task = null; state.original = null; state.output = null; state.view = 'result'; await context(); });
-for (const view of ['result', 'original', 'compare']) bind('show-' + view, () => { state.view = view; });
+bind('clear-input', async () => { ++state.selection; state.refs = []; state.task = null; state.original = null; state.output = null; state.view = 'result'; state.loupe = false; await context(); });
+for (const view of ['result', 'original', 'compare', 'curtain']) bind('show-' + view, () => { state.view = view; });
+bind('toggle-loupe', () => { state.loupe = !state.loupe; });
+$('curtain-slider').oninput = event => { state.curtainPct = Number(event.target.value); render(); };
+(() => {
+  const vp = $('curtain-viewport');
+  let dragging = false;
+  const updateFromEvent = ev => {
+    const rect = vp.getBoundingClientRect();
+    if (!rect.width) return;
+    state.curtainPct = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
+    render();
+  };
+  vp.addEventListener('pointerdown', ev => { dragging = true; vp.setPointerCapture?.(ev.pointerId); updateFromEvent(ev); });
+  vp.addEventListener('pointermove', ev => { if (dragging) updateFromEvent(ev); });
+  vp.addEventListener('pointerup', () => { dragging = false; });
+  vp.addEventListener('pointercancel', () => { dragging = false; });
+})();
 $('pick-preview').onclick = () => $('file').click();
 $('file').onchange = event => {
   const files = [...event.target.files];
