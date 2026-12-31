@@ -27,7 +27,7 @@ jobs:
           cache-dependency-path: miniapp/package-lock.json
       - name: Check version alignment
         run: node scripts/sync-version.mjs --check
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - run: uv pip install --system -r requirements.txt pytest pytest-xdist
