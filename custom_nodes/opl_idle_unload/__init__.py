@@ -49,6 +49,8 @@ class IdleUnloadWatchdog:
         now = self._clock()
         self.last_active_mono: float = now
         self.unloaded_since_activity: bool = False
+        self._saw_clean: bool = False
+        self._last_unload_request_mono: float | None = None
         self.unload_count: int = 0
         self.last_unload_at: float | None = None
         self.last_queue_busy: bool = False
@@ -79,6 +81,8 @@ class IdleUnloadWatchdog:
                 if busy:
                     self.last_active_mono = now
                     self.unloaded_since_activity = False
+                    self._saw_clean = False
+                    self._last_unload_request_mono = None
                     self.last_models_loaded = self._safe_models_loaded()
                     return "busy"
 
@@ -86,10 +90,26 @@ class IdleUnloadWatchdog:
                 self.last_models_loaded = loaded
                 if not loaded:
                     self.unloaded_since_activity = True
+                    self._saw_clean = True
+                    self._last_unload_request_mono = None
                     return "already_clean"
 
                 if self.unloaded_since_activity:
-                    return "already_requested"
+                    # Detect models reloaded by a short task that completed between polling ticks.
+                    if self._saw_clean:
+                        self._saw_clean = False
+                        self.unloaded_since_activity = False
+                        self.last_active_mono = now
+                        return "waiting"
+                    q_flags = getattr(self.prompt_queue, "flags", None)
+                    flags_consumed = isinstance(q_flags, dict) and not q_flags.get("unload_models")
+                    last_req = self._last_unload_request_mono
+                    elapsed_since_req = (now - last_req) if last_req is not None else float("inf")
+                    retry_grace = self.idle_unload_sec if flags_consumed else max(self.idle_unload_sec * 2.0, 300.0)
+                    if elapsed_since_req < retry_grace:
+                        return "already_requested"
+                    self.unloaded_since_activity = False
+                    self._last_unload_request_mono = None
 
                 idle_s = now - self.last_active_mono
                 if idle_s < self.idle_unload_sec:
@@ -100,11 +120,15 @@ class IdleUnloadWatchdog:
                     self.last_queue_busy = True
                     self.last_active_mono = self._clock()
                     self.unloaded_since_activity = False
+                    self._saw_clean = False
+                    self._last_unload_request_mono = None
                     return "busy"
 
                 self.prompt_queue.set_flag("unload_models", True)
                 self.prompt_queue.set_flag("free_memory", True)
                 self.unloaded_since_activity = True
+                self._saw_clean = False
+                self._last_unload_request_mono = now
                 self.unload_count += 1
                 self.last_unload_at = self._wall_clock()
                 self._logger(

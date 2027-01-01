@@ -103,6 +103,97 @@ class IdleUnloadWatchdogTests(unittest.TestCase):
         self.assertEqual(wd.tick(), "disabled")
         self.assertEqual(q.flags, [])
 
+    def test_recovers_after_short_task_sneaks_between_polls(self) -> None:
+        class _DictQueue:
+            def __init__(self) -> None:
+                self.flags: dict[str, bool] = {}
+
+            def get_current_queue(self):
+                return [], []
+
+            def set_flag(self, name: str, value: bool) -> None:
+                self.flags[name] = value
+
+        now = [0.0]
+        loaded = [True]
+        q = _DictQueue()
+        wd = wd_mod.IdleUnloadWatchdog(
+            q,
+            lambda: loaded[0],
+            idle_unload_sec=60.0,
+            poll_sec=10.0,
+            clock=lambda: now[0],
+        )
+        now[0] = 60.0
+        self.assertEqual(wd.tick(), "unloaded")
+        self.assertTrue(q.flags.get("unload_models"))
+        # Short task consumes flags and reloads model between ticks.
+        q.flags.clear()
+        now[0] = 120.0
+        self.assertEqual(wd.tick(), "unloaded")
+        self.assertEqual(wd.unload_count, 2)
+
+        # Also recovers when already_clean was observed and a short task reloaded before next tick.
+        loaded[0] = False
+        now[0] = 130.0
+        self.assertEqual(wd.tick(), "already_clean")
+        loaded[0] = True
+        now[0] = 140.0
+        self.assertEqual(wd.tick(), "waiting")
+        now[0] = 200.0
+        self.assertEqual(wd.tick(), "unloaded")
+        self.assertEqual(wd.unload_count, 3)
+
+    def test_terminal_release_retries_after_transient_failure_and_resyncs_on_409(self) -> None:
+        lease_doc = {
+            "node_id": "gpu-primary",
+            "lease_id": "L-retry-1",
+            "generation": 1,
+            "nonce": "n1",
+            "owner_task": "task-r1",
+            "ttl_seconds": 300,
+        }
+        rec = {"task_id": "task-r1", "status": "completed", "fleet_lease": lease_doc}
+        with mock.patch.object(image_tasks.fleet_gpu_lease, "release_gpu_lease", return_value=False):
+            self.assertFalse(image_tasks._release_task_lease_if_terminal(rec))
+        self.assertIsNone(lease_doc.get("released_at"))
+        with mock.patch.object(image_tasks.fleet_gpu_lease, "release_gpu_lease", return_value=True):
+            self.assertTrue(image_tasks._release_task_lease_if_terminal(rec))
+        self.assertIsNotNone(lease_doc.get("released_at"))
+
+        # Ambiguous heartbeat 503 marks generation_uncertain; 409 on release resyncs via GET and succeeds.
+        hb_lease = {
+            "node_id": "gpu-primary",
+            "lease_id": "L-hb-1",
+            "generation": 1,
+            "nonce": "n1",
+            "owner_task": "task-hb",
+            "ttl_seconds": 300,
+            "gateway_url": f"{_HTTP}127.0.0.1:18945",
+        }
+        with mock.patch.object(fleet_gpu_lease, "_gateway_post", return_value=(503, {}, "timeout")):
+            hb_res = fleet_gpu_lease.heartbeat_gpu_lease(hb_lease)
+        self.assertFalse(hb_res["ok"])
+        self.assertTrue(hb_lease.get("generation_uncertain"))
+
+        post_calls: list[dict] = []
+        def fake_post(path, payload, *, gateway_url, timeout=15.0):
+            post_calls.append(dict(payload))
+            if payload["generation"] == 1:
+                return (409, {"ok": False, "error_code": "stale_generation"}, "stale")
+            return (200, {"ok": True}, "")
+
+        def fake_get(path, *, gateway_url, timeout=5.0):
+            return (200, {"lease": {"lease_id": "L-hb-1", "owner_task": "task-hb", "generation": 2, "nonce": "n2"}}, "")
+
+        with (
+            mock.patch.object(fleet_gpu_lease, "_gateway_post", side_effect=fake_post),
+            mock.patch.object(fleet_gpu_lease, "_gateway_get", side_effect=fake_get),
+        ):
+            self.assertTrue(fleet_gpu_lease.release_gpu_lease(hb_lease))
+        self.assertEqual([c["generation"] for c in post_calls], [1, 2])
+        self.assertEqual(hb_lease["nonce"], "n2")
+
 
 class FleetGpuCapWrapperTests(unittest.TestCase):
     def test_loopback_vs_fleet_detection_and_capability_mapping(self) -> None:
