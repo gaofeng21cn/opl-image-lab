@@ -99,8 +99,10 @@ def resolve_comfy_endpoint(
         if (
             resolved_env.get("OPL_IMAGE_FLEET_CAPABILITY", "").strip()
             or resolved_env.get("OPL_IMAGE_FLEET_NODE", "").strip()
+            or resolved_env.get("OPL_FLEET_GATEWAY_URL", "").strip()
             or settings.get("fleet_capability")
             or settings.get("fleet_node")
+            or settings.get("fleet_gateway_url")
         ):
             return "auto", False
         return f"http://127.0.0.1:{default_port}", True
