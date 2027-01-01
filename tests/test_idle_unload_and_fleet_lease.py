@@ -1,9 +1,12 @@
 import importlib.util
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import uuid
@@ -108,6 +111,32 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
         self.assertTrue(fleet_gpu_lease.is_fleet_managed_endpoint("auto", {}, {}))
         self.assertTrue(fleet_gpu_lease.is_fleet_managed_endpoint(f"{_HTTP}192.0.2.10:28189", {}, {}))
         self.assertTrue(fleet_gpu_lease.is_fleet_managed_endpoint(f"{_HTTP}127.0.0.1:28189", {"fleet_node": "gpu-primary"}, {}))
+        self.assertTrue(
+            fleet_gpu_lease.is_fleet_managed_endpoint(
+                f"{_HTTP}127.0.0.1:28189",
+                {},
+                {"OPL_FLEET_GATEWAY_URL": f"{_HTTP}127.0.0.1:18945"},
+            )
+        )
+        self.assertTrue(
+            fleet_gpu_lease.is_fleet_managed_endpoint(
+                f"{_HTTP}127.0.0.1:18945/v1/cap/image.realistic_nsfw",
+                {},
+                {},
+            )
+        )
+        with mock.patch.object(image_tasks, "COMFY", "auto"), mock.patch.object(image_tasks, "SETTINGS", {}):
+            self.assertTrue(image_tasks.is_fleet_managed_endpoint())
+
+        import settings as image_settings
+        self.assertEqual(
+            image_settings.resolve_comfy_endpoint({}, env={"OPL_FLEET_GATEWAY_URL": f"{_HTTP}127.0.0.1:18945"}),
+            ("auto", False),
+        )
+        self.assertEqual(
+            image_settings.resolve_comfy_endpoint({"fleet_gateway_url": f"{_HTTP}127.0.0.1:18945"}, env={}),
+            ("auto", False),
+        )
 
         self.assertEqual(fleet_gpu_lease.select_image_capability({"image_refs": []}, {}, {}), "image.realistic_nsfw")
         self.assertEqual(fleet_gpu_lease.select_image_capability({"image_refs": ["input:abc"]}, {}, {}), "image.edit_nsfw")
@@ -115,20 +144,22 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
             fleet_gpu_lease.select_image_capability({}, {"fleet_capability": "image.anime_nsfw"}, {}),
             "image.anime_nsfw",
         )
-        # Default node resolution uses 'auto' for 4090 -> 3090 failover unless explicitly pinned
         self.assertEqual(fleet_gpu_lease.resolve_requested_node({"fleet_node": "gpu-primary"}, {}), "auto")
         self.assertEqual(
             fleet_gpu_lease.resolve_requested_node({"fleet_node": "gpu-primary", "fleet_pin_node": True}, {}),
             "gpu-primary",
         )
 
-    def test_fail_closed_when_cli_missing_on_shared_gpu(self) -> None:
-        with mock.patch.object(fleet_gpu_lease, "_find_opl_fleet_bin", return_value=None):
-            # Local loopback does not require opl-fleet
+    def test_fail_closed_when_gateway_unreachable_on_shared_gpu(self) -> None:
+        with mock.patch.object(fleet_gpu_lease, "_gateway_post", return_value=(0, {}, "connection refused")):
             self.assertIsNone(
-                fleet_gpu_lease.acquire_image_capability("task-local", comfy_url=f"{_HTTP}127.0.0.1:28189", settings={}, env={})
+                fleet_gpu_lease.acquire_image_capability(
+                    "task-local",
+                    comfy_url=f"{_HTTP}127.0.0.1:28189",
+                    settings={},
+                    env={},
+                )
             )
-            # Shared Fleet GPU mode MUST fail closed instead of running unleased
             with self.assertRaises(RuntimeError):
                 fleet_gpu_lease.acquire_image_capability("task-remote", comfy_url="auto", settings={}, env={})
 
@@ -136,86 +167,142 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
         busy_payload = {
             "ok": False,
             "status": "busy",
-            "code": 409,
+            "error_code": "gpu_busy",
             "holder": "autocast-tts-job",
             "ttl_remaining_sec": 75,
         }
-        with mock.patch.object(fleet_gpu_lease, "_run_fleet_native", return_value=(2, busy_payload, "busy")):
+        with mock.patch.object(fleet_gpu_lease, "_gateway_post", return_value=(409, busy_payload, "busy")):
             with self.assertRaises(RuntimeError) as ctx:
                 fleet_gpu_lease.acquire_image_capability("task-123", comfy_url="auto", settings={}, env={})
             self.assertIn("autocast-tts-job", str(ctx.exception))
 
-    def test_native_json_contract_no_deprecated_flags_and_failover_endpoint(self) -> None:
-        captured_cmds: list[list[str]] = []
+    def test_http_gateway_route_acquire_heartbeat_release_contract(self) -> None:
+        requests_log: list[tuple[str, dict]] = []
 
-        def _fake_subprocess_run(cmd, **kwargs):
-            captured_cmds.append(list(cmd))
-            if "acquire" in cmd:
-                body = {
-                    "ok": True,
-                    "status": "acquired",
-                    "tier": "lan",
-                    "node_id": "gpu-secondary",
-                    "logical_node_id": "ws-secondary",
-                    "endpoint": f"{_HTTP}198.51.100.20:28189",
-                    "warm_hit": False,
-                    "evicted_services": ["tts"],
-                    "lease": {
-                        "lease_id": "L-failover-2",
-                        "generation": 4,
-                        "nonce": "nonce-sec",
-                        "owner_task": "opl-image-abcdef12-345",
-                    },
-                }
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+        class GatewayHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
 
-        import subprocess
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                requests_log.append((self.path, body))
+                if self.path == "/v1/route":
+                    resp = {
+                        "ok": True,
+                        "capability": body["capability"],
+                        "gateway_proxy_prefix": f"/v1/cap/{body['capability']}",
+                        "endpoints": [
+                            {
+                                "node_id": "gpu-secondary",
+                                "logical_node_id": "gpu-secondary",
+                                "tier": "lan",
+                                "endpoint": f"{_HTTP}198.51.100.20:28189",
+                            }
+                        ],
+                    }
+                elif self.path == "/v1/leases/acquire":
+                    resp = {
+                        "ok": True,
+                        "status": "acquired",
+                        "tier": "lan",
+                        "node_id": "gpu-secondary",
+                        "logical_node_id": "gpu-secondary",
+                        "endpoint": f"{_HTTP}198.51.100.20:28189",
+                        "warm_hit": False,
+                        "evicted_services": ["tts"],
+                        "lease": {
+                            "lease_id": "L-failover-2",
+                            "generation": 4,
+                            "nonce": "nonce-sec",
+                            "owner_task": body["owner_task"],
+                            "ttl_seconds": 300,
+                        },
+                    }
+                elif self.path == "/v1/leases/heartbeat":
+                    resp = {
+                        "ok": True,
+                        "action": "renew",
+                        "yield_requested": False,
+                        "lease": {
+                            "lease_id": body["lease_id"],
+                            "generation": body["generation"] + 1,
+                            "nonce": "nonce-sec-2",
+                            "expires_at": "2027-01-01T10:10:00Z",
+                        },
+                    }
+                elif self.path == "/v1/leases/release":
+                    resp = {"ok": True, "action": "release"}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(resp).encode("utf-8"))
 
-        with (
-            mock.patch.object(fleet_gpu_lease, "_find_opl_fleet_bin", return_value="/usr/local/bin/opl-fleet-core"),
-            mock.patch.object(fleet_gpu_lease.subprocess, "run", side_effect=_fake_subprocess_run),
-        ):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), GatewayHandler)
+        except PermissionError:
+            self.skipTest("loopback socket blocked in sandbox")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        gateway = f"{_HTTP}127.0.0.1:{server.server_port}"
+        try:
+            env = {"OPL_FLEET_GATEWAY_URL": gateway}
+            resolved = fleet_gpu_lease.resolve_active_comfy_endpoint("auto", {}, env)
+            self.assertEqual(resolved, f"{gateway}/v1/cap/image.realistic_nsfw")
+
             doc = fleet_gpu_lease.acquire_image_capability(
                 "abcdef12-3456",
                 request={"image_refs": []},
                 comfy_url="auto",
                 settings={"fleet_node": "gpu-primary"},
-                env={},
+                env=env,
             )
             assert doc is not None
             self.assertEqual(doc["node_id"], "gpu-secondary")
-            self.assertEqual(doc["endpoint"], f"{_HTTP}198.51.100.20:28189")
+            self.assertEqual(doc["endpoint"], f"{gateway}/v1/cap/image.realistic_nsfw")
             self.assertEqual(doc["lease_id"], "L-failover-2")
+            self.assertEqual(doc["generation"], 4)
+            self.assertEqual(doc["nonce"], "nonce-sec")
+
+            hb = fleet_gpu_lease.heartbeat_gpu_lease(doc)
+            self.assertTrue(hb["ok"])
+            self.assertEqual(doc["generation"], 5)
+            self.assertEqual(doc["nonce"], "nonce-sec-2")
+
             self.assertTrue(fleet_gpu_lease.release_gpu_lease(doc))
 
-            for cmd in captured_cmds:
-                self.assertNotIn("--json", cmd, "deprecated --json flag must never be passed")
-                self.assertNotIn("--allow-interactive", cmd, "deprecated --allow-interactive flag must never be passed")
-            import os
+            acq_body = requests_log[1][1]
+            self.assertEqual(acq_body["on_busy"], "wait")
+            self.assertEqual(acq_body["wait_timeout_sec"], 90)
+            self.assertEqual(acq_body["priority"], 850)
+            self.assertEqual(acq_body["ttl_seconds"], 300)
+            self.assertEqual(acq_body["owner_pid"], os.getpid())
+            self.assertTrue(acq_body["allow_wake"])
 
-            self.assertEqual(captured_cmds[0][1:3], ["cap", "acquire"])
-            self.assertIn("--on-busy", captured_cmds[0])
-            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--on-busy") + 1], "wait")
-            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--wait-timeout") + 1], "90")
-            self.assertIn("--owner-pid", captured_cmds[0])
-            self.assertEqual(captured_cmds[0][captured_cmds[0].index("--owner-pid") + 1], str(os.getpid()))
-            self.assertIn("--allow-wake", captured_cmds[0])
-            self.assertEqual(captured_cmds[1][1:3], ["cap", "release"])
+            rel_body = requests_log[3][1]
+            self.assertEqual(rel_body["generation"], 5)
+            self.assertEqual(rel_body["nonce"], "nonce-sec-2")
+        finally:
+            server.shutdown()
+            server.server_close()
 
-    def test_p4_3_wait_timeout_falls_back_to_local_mps_only_when_allowed_else_human_error(self) -> None:
-        calls: list[list[str]] = []
+    def test_wait_timeout_falls_back_to_local_pin_only_when_allowed_else_human_error(self) -> None:
+        calls: list[tuple[str, dict, float]] = []
 
-        def _fake_fleet_local_allowed(args, *, timeout=15.0):
-            calls.append(list(args))
-            if "--on-busy" in args and args[args.index("--on-busy") + 1] == "wait":
-                self.assertGreaterEqual(timeout, 60.0)
+        def _fake_gateway_local_allowed(path, payload, *, gateway_url, timeout=15.0):
+            calls.append((path, dict(payload), timeout))
+            if payload.get("on_busy") == "wait":
+                self.assertGreaterEqual(timeout, 105.0)
                 return (
-                    2,
+                    409,
                     {
                         "ok": False,
                         "status": "busy",
-                        "code": 409,
+                        "error_code": "gpu_busy",
                         "holder": "autocast-tts-dual",
                         "ttl_remaining_sec": 28,
                         "local_fallback_allowed": True,
@@ -223,18 +310,26 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
                     "busy",
                 )
             return (
-                0,
+                200,
                 {
                     "ok": True,
                     "tier": "local",
-                    "node_id": "local-mac",
+                    "node_id": "local-ctrl",
+                    "logical_node_id": "local",
                     "endpoint": f"{_HTTP}127.0.0.1:28189",
-                    "lease": None,
+                    "lease": {
+                        "lease_id": "local-pin-1",
+                        "node_id": "local-ctrl",
+                        "generation": 1,
+                        "nonce": "pin-nonce",
+                        "owner_task": payload["owner_task"],
+                        "port": 28189,
+                    },
                 },
                 "",
             )
 
-        with mock.patch.object(fleet_gpu_lease, "_run_fleet_native", side_effect=_fake_fleet_local_allowed):
+        with mock.patch.object(fleet_gpu_lease, "_gateway_post", side_effect=_fake_gateway_local_allowed):
             fb_doc = fleet_gpu_lease.acquire_image_capability(
                 "task-mps-fb",
                 comfy_url="auto",
@@ -243,18 +338,24 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
             )
             assert fb_doc is not None
             self.assertEqual(fb_doc["tier"], "local")
-            self.assertEqual(fb_doc["endpoint"], f"{_HTTP}127.0.0.1:28189")
+            self.assertEqual(fb_doc["endpoint"], f"{_HTTP}127.0.0.1:18945/v1/cap/image.anime_nsfw")
+            self.assertEqual(fb_doc["lease_id"], "local-pin-1")
+            self.assertEqual(
+                fleet_gpu_lease.lease_headers(fb_doc),
+                {"X-Opl-Lease-Id": "local-pin-1", "X-Opl-Node": "local", "X-Opl-Local-Port": "28189"},
+            )
             self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1]["on_busy"], "failover")
 
         with mock.patch.object(
             fleet_gpu_lease,
-            "_run_fleet_native",
+            "_gateway_post",
             return_value=(
-                2,
+                409,
                 {
                     "ok": False,
                     "status": "busy",
-                    "code": 409,
+                    "error_code": "gpu_busy",
                     "holder": "autocast-tts-pinned",
                     "ttl_remaining_sec": 42,
                     "local_fallback_allowed": False,
@@ -272,7 +373,7 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
                 fleet_gpu_lease.acquire_image_capability("task-nowake", comfy_url="auto", settings={}, env={}, allow_wake=False)
             self.assertIn("45s", str(ctx_nowake.exception))
 
-    def test_submit_and_refresh_stick_to_failover_endpoint_and_release_lease(self) -> None:
+    def test_submit_and_refresh_stick_to_gateway_proxy_and_release_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_img = root / "results/agent-app/out.png"
@@ -290,21 +391,24 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
             out_img.write_bytes(png_bytes)
 
             ident = str(uuid.uuid4())
-            failover_ep = f"{_HTTP}198.51.100.20:28189"
+            gateway_ep = f"{_HTTP}127.0.0.1:18945/v1/cap/image.realistic_nsfw"
             lease_stub = {
                 "capability": "image.realistic_nsfw",
                 "tier": "lan",
                 "node_id": "gpu-secondary",
-                "endpoint": failover_ep,
+                "endpoint": gateway_ep,
                 "lease_id": "L-99",
                 "generation": 2,
                 "nonce": "abc",
                 "owner_task": "opl-image-test",
+                "ttl_seconds": 300,
+                "acquired_at": 10**12,
+                "last_renewed_at": 10**12,
             }
-            api_endpoints: list[tuple[str, str, str | None]] = []
+            api_calls: list[tuple[str, str, str | None, dict | None]] = []
 
             def _fake_api(method, route, **kwargs):
-                api_endpoints.append((method, route, kwargs.get("base_url")))
+                api_calls.append((method, route, kwargs.get("base_url"), kwargs.get("lease_headers")))
                 if route == "/queue":
                     return {"queue_running": [], "queue_pending": []}
                 if route == "/prompt":
@@ -330,15 +434,16 @@ class FleetGpuCapWrapperTests(unittest.TestCase):
             ):
                 submitted = image_tasks.submit({"task_id": ident, "prompt": "a crystal lantern"})
                 self.assertEqual(submitted["status"], "queued")
-                self.assertEqual(submitted["comfy_endpoint"], failover_ep)
+                self.assertEqual(submitted["comfy_endpoint"], gateway_ep)
 
                 updated = image_tasks.refresh(submitted)
                 self.assertEqual(updated["status"], "completed")
                 self.assertIn("released_at", updated["fleet_lease"])
                 rel_mock.assert_called_once()
 
-                for _m, _r, ep in api_endpoints:
-                    self.assertEqual(ep, failover_ep)
+                for _m, _r, ep, hdrs in api_calls:
+                    self.assertEqual(ep, gateway_ep)
+                    self.assertEqual(hdrs, {"X-Opl-Lease-Id": "L-99", "X-Opl-Node": "gpu-secondary"})
 
 
 if __name__ == "__main__":

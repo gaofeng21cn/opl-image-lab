@@ -361,5 +361,265 @@ class OwnerContract(unittest.TestCase):
         self.assertEqual(failed["status"], "failed")
 
 
+class FleetGatewayProxyTests(unittest.TestCase):
+    @staticmethod
+    def _minimal_png() -> bytes:
+        import struct
+        import zlib
+
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\xff"))
+            + _chunk(b"IEND", b"")
+        )
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.orig_root = owner.ROOT
+        self.orig_state = owner.STATE
+        self.orig_comfy = owner.COMFY
+        self.orig_is_local = owner.IS_LOCAL
+        self.orig_settings = owner.SETTINGS
+        self.orig_comfy_url = owner.COMFY_URL
+        self.heartbeat_mode = "ok"
+        self.proxy_calls = []
+        self.lease_calls = []
+        self.history = {}
+        self.remote_files = {}
+        self.server = None
+
+        test = self
+
+        class GatewayProxy(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                hdrs = {
+                    "X-Opl-Lease-Id": self.headers.get("X-Opl-Lease-Id"),
+                    "X-Opl-Node": self.headers.get("X-Opl-Node"),
+                }
+                test.proxy_calls.append(("GET", parsed.path, hdrs))
+                if parsed.path.endswith("/queue"):
+                    data = {"queue_running": [], "queue_pending": []}
+                elif "/history/" in parsed.path:
+                    data = test.history
+                elif parsed.path.endswith("/view"):
+                    params = dict(urllib.parse.parse_qsl(parsed.query))
+                    blob = test.remote_files.get((params.get("subfolder", ""), params.get("filename", "")))
+                    if blob is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
+                else:
+                    data = {}
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode("utf-8"))
+
+            def do_POST(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length else b""
+                if parsed.path == "/v1/route":
+                    body = json.loads(raw_body.decode("utf-8"))
+                    test.lease_calls.append((parsed.path, body))
+                    cap = body["capability"]
+                    resp = {
+                        "ok": True,
+                        "capability": cap,
+                        "gateway_proxy_prefix": f"/v1/cap/{cap}",
+                        "endpoints": [{"node_id": "gpu-primary", "tier": "lan", "endpoint": "http://198.51.100.10:28189"}],
+                    }
+                    code = 200
+                elif parsed.path == "/v1/leases/acquire":
+                    body = json.loads(raw_body.decode("utf-8"))
+                    test.lease_calls.append((parsed.path, body))
+                    resp = {
+                        "ok": True,
+                        "tier": "lan",
+                        "node_id": "gpu-primary",
+                        "logical_node_id": "gpu-primary",
+                        "endpoint": "http://198.51.100.10:28189",
+                        "lease": {
+                            "lease_id": "L-gw-1",
+                            "generation": 1,
+                            "nonce": "nonce-1",
+                            "owner_task": body["owner_task"],
+                            "ttl_seconds": 300,
+                        },
+                    }
+                    code = 200
+                elif parsed.path == "/v1/leases/heartbeat":
+                    body = json.loads(raw_body.decode("utf-8"))
+                    test.lease_calls.append((parsed.path, body))
+                    if test.heartbeat_mode == "expired":
+                        code = 409
+                        resp = {"ok": False, "error_code": "lease_expired", "message": "lease expired"}
+                    else:
+                        code = 200
+                        resp = {
+                            "ok": True,
+                            "action": "renew",
+                            "lease": {
+                                "lease_id": body["lease_id"],
+                                "generation": body["generation"] + 1,
+                                "nonce": f"nonce-{body['generation'] + 1}",
+                                "expires_at": "2027-01-01T10:15:00Z",
+                            },
+                        }
+                elif parsed.path == "/v1/leases/release":
+                    body = json.loads(raw_body.decode("utf-8"))
+                    test.lease_calls.append((parsed.path, body))
+                    code = 200
+                    resp = {"ok": True, "action": "release"}
+                else:
+                    hdrs = {
+                        "X-Opl-Lease-Id": self.headers.get("X-Opl-Lease-Id"),
+                        "X-Opl-Node": self.headers.get("X-Opl-Node"),
+                    }
+                    test.proxy_calls.append(("POST", parsed.path, hdrs))
+                    if parsed.path.endswith("/upload/image"):
+                        resp = {"name": "uploaded_gw.png", "subfolder": "agent-app", "type": "input"}
+                        code = 200
+                    elif parsed.path.endswith("/prompt"):
+                        data = json.loads(raw_body.decode("utf-8"))
+                        resp = {"prompt_id": data["prompt_id"]}
+                        code = 200
+                    else:
+                        resp = {}
+                        code = 200
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), GatewayProxy)
+        except PermissionError:
+            self.temp.cleanup()
+            self.skipTest("loopback socket blocked in sandbox")
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.gateway_url = f"http://127.0.0.1:{self.server.server_port}"
+
+        owner.ROOT = self.root
+        owner.STATE = self.root / "runtime/agent-app"
+        owner.COMFY = "auto"
+        owner.COMFY_URL = "auto"
+        owner.IS_LOCAL = False
+        owner.SETTINGS = {"comfy_url": "auto", "fleet_gateway_url": self.gateway_url}
+
+    def tearDown(self):
+        owner.ROOT = self.orig_root
+        owner.STATE = self.orig_state
+        owner.COMFY = self.orig_comfy
+        owner.IS_LOCAL = self.orig_is_local
+        owner.SETTINGS = self.orig_settings
+        owner.COMFY_URL = self.orig_comfy_url
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        self.temp.cleanup()
+
+    def test_gateway_proxy_headers_heartbeat_renewal_and_no_free_control(self):
+        png = self._minimal_png()
+        in_dir = self.root / "inputs/agent-app"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        import hashlib
+        digest = hashlib.sha256(png).hexdigest()
+        (in_dir / f"{digest}.png").write_bytes(png)
+
+        ident = str(uuid.uuid4())
+        submitted = owner.execute({
+            "operation": "submit",
+            "task_id": ident,
+            "prompt": "editorial ink lantern",
+            "image_refs": [f"input:{digest}"],
+        })
+        self.assertEqual(submitted["status"], "queued")
+        self.assertEqual(submitted["comfy_endpoint"], f"{self.gateway_url}/v1/cap/image.edit_nsfw")
+
+        # Simulate elapsed time > ttl * 0.4 (120s) while still queued/running
+        submitted["fleet_lease"]["last_renewed_at"] = 0.0
+        owner.save(submitted)
+        polled = owner.execute({"operation": "get", "task_id": ident})
+        self.assertEqual(polled["fleet_lease"]["generation"], 2)
+        self.assertEqual(polled["fleet_lease"]["nonce"], "nonce-2")
+        persisted = owner.load(ident)
+        self.assertEqual(persisted["fleet_lease"]["generation"], 2)
+        self.assertEqual(persisted["fleet_lease"]["nonce"], "nonce-2")
+
+        # Now complete via gateway /history and /view
+        self.remote_files[("agent-app", "gw_out.png")] = png
+        self.history = {
+            ident: {
+                "status": {"status_str": "success"},
+                "outputs": {"8": {"images": [{"type": "output", "subfolder": "agent-app", "filename": "gw_out.png"}]}},
+            }
+        }
+        done = owner.execute({"operation": "get", "task_id": ident})
+        self.assertEqual(done["status"], "completed")
+        self.assertTrue((self.root / "results/agent-app/gw_out.png").is_file())
+
+        # Verify lease headers were propagated to all proxy calls and updated gen/nonce used on release
+        for _method, path, hdrs in self.proxy_calls:
+            self.assertTrue(path.startswith("/v1/cap/image.edit_nsfw/"))
+            self.assertEqual(hdrs["X-Opl-Lease-Id"], "L-gw-1")
+            self.assertEqual(hdrs["X-Opl-Node"], "gpu-primary")
+        release_calls = [body for path, body in self.lease_calls if path == "/v1/leases/release"]
+        self.assertEqual(len(release_calls), 1)
+        self.assertEqual(release_calls[0]["generation"], 2)
+        self.assertEqual(release_calls[0]["nonce"], "nonce-2")
+
+        # control("release") must NOT send /free to gateway/node
+        ctrl = owner.execute({"operation": "control", "action": "release"})
+        self.assertEqual(ctrl["status"], "managed_by_fleet")
+        self.assertFalse(any(path.endswith("/free") for _m, path, _h in self.proxy_calls))
+
+    def test_refresh_continues_fetch_when_heartbeat_returns_409_lease_expired(self):
+        png = self._minimal_png()
+        ident = str(uuid.uuid4())
+        submitted = owner.execute({
+            "operation": "submit",
+            "task_id": ident,
+            "prompt": "paper boat on calm water",
+        })
+        self.assertEqual(submitted["status"], "queued")
+
+        submitted["fleet_lease"]["last_renewed_at"] = 0.0
+        owner.save(submitted)
+        self.heartbeat_mode = "expired"
+        self.remote_files[("agent-app", "expired_ok.png")] = png
+        self.history = {
+            ident: {
+                "status": {"status_str": "success"},
+                "outputs": {"8": {"images": [{"type": "output", "subfolder": "agent-app", "filename": "expired_ok.png"}]}},
+            }
+        }
+        stderr_buf = io.StringIO()
+        original_stderr = sys.stderr
+        sys.stderr = stderr_buf
+        try:
+            done = owner.execute({"operation": "get", "task_id": ident})
+        finally:
+            sys.stderr = original_stderr
+        self.assertEqual(done["status"], "completed")
+        self.assertTrue((self.root / "results/agent-app/expired_ok.png").is_file())
+        self.assertIn("lease_expired", stderr_buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
