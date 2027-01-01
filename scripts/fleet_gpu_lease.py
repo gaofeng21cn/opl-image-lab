@@ -399,6 +399,67 @@ def acquire_image_capability(
     )
 
 
+def _gateway_get(
+    path: str,
+    *,
+    gateway_url: str,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, Any], str]:
+    url = f"{gateway_url.rstrip('/')}{path}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            parsed = json.loads(raw) if raw else {}
+            return int(getattr(resp, "status", 200)), (parsed if isinstance(parsed, dict) else {}), ""
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), {}, str(exc.reason or f"HTTP {exc.code}")
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        return 0, {}, str(exc)
+
+
+def resync_gpu_lease_state(
+    lease_doc: dict[str, Any] | None,
+    *,
+    gateway_url: str | None = None,
+) -> bool:
+    """Best-effort resync of generation/nonce after an ambiguous heartbeat timeout."""
+    if not isinstance(lease_doc, dict):
+        return False
+    lease_id = str(lease_doc.get("lease_id") or "").strip()
+    owner_task = str(lease_doc.get("owner_task") or "").strip()
+    if not lease_id or not owner_task:
+        return False
+    gateway = resolve_gateway_url(
+        gateway_url=gateway_url or str(lease_doc.get("gateway_url") or "").strip() or None
+    )
+    status_code, payload, _ = _gateway_get(
+        f"/v1/leases/{urllib.parse.quote(lease_id, safe='')}",
+        gateway_url=gateway,
+        timeout=5.0,
+    )
+    if status_code != 200 or not isinstance(payload, dict):
+        return False
+    lease_obj = payload.get("lease") if isinstance(payload.get("lease"), dict) else payload
+    if str(lease_obj.get("lease_id") or "") != lease_id:
+        return False
+    if str(lease_obj.get("owner_task") or "") != owner_task:
+        return False
+    new_gen = lease_obj.get("generation")
+    new_nonce = lease_obj.get("nonce")
+    updated = False
+    if isinstance(new_gen, int) and new_gen > int(lease_doc.get("generation") or 0):
+        lease_doc["generation"] = new_gen
+        updated = True
+    if new_nonce:
+        lease_doc["nonce"] = str(new_nonce)
+        updated = True
+    if updated:
+        lease_doc.pop("generation_uncertain", None)
+    return updated
+
+
 def heartbeat_gpu_lease(
     lease_doc: dict[str, Any] | None,
     *,
@@ -442,6 +503,7 @@ def heartbeat_gpu_lease(
         new_exp = lease_obj.get("expires_at") or payload.get("expires_at")
         lease_doc["generation"] = new_gen
         lease_doc["nonce"] = new_nonce
+        lease_doc.pop("generation_uncertain", None)
         lease_doc["last_renewed_at"] = time.time()
         if new_exp:
             lease_doc["expires_at"] = str(new_exp)
@@ -454,9 +516,12 @@ def heartbeat_gpu_lease(
             "expires_at": new_exp,
             "yield_requested": bool(payload.get("yield_requested", False)),
         }
+    eff_status = status_code or 503
+    if eff_status in {0, 502, 503, 504}:
+        lease_doc["generation_uncertain"] = True
     return {
         "ok": False,
-        "status_code": status_code or 503,
+        "status_code": eff_status,
         "error_code": str(payload.get("error_code") or ("lease_expired" if status_code == 409 else "heartbeat_failed")),
         "message": str(payload.get("message") or err_txt or "heartbeat failed"),
     }
@@ -485,19 +550,33 @@ def release_gpu_lease(
     gateway = resolve_gateway_url(
         gateway_url=gateway_url or str(lease_doc.get("gateway_url") or "").strip() or None
     )
-    status_code, payload, err_txt = _gateway_post(
-        "/v1/leases/release",
-        {
-            "node_id": node_id,
-            "lease_id": lease_id,
-            "generation": int(generation),
-            "nonce": nonce,
-            "owner_task": owner_task,
-            "unload_self": bool(unload_self),
-        },
-        gateway_url=gateway,
-        timeout=10.0,
-    )
+
+    def _send_release() -> tuple[int, dict[str, Any], str]:
+        return _gateway_post(
+            "/v1/leases/release",
+            {
+                "node_id": node_id,
+                "lease_id": lease_id,
+                "generation": int(lease_doc.get("generation") or generation),
+                "nonce": str(lease_doc.get("nonce") or nonce),
+                "owner_task": owner_task,
+                "unload_self": bool(unload_self),
+            },
+            gateway_url=gateway,
+            timeout=10.0,
+        )
+
+    status_code, payload, err_txt = _send_release()
+    if status_code == 409 and (
+        lease_doc.get("generation_uncertain")
+        or str(payload.get("error_code") or "") in {"stale_generation", "generation_mismatch", "invalid_nonce"}
+    ):
+        if resync_gpu_lease_state(lease_doc, gateway_url=gateway):
+            status_code, payload, err_txt = _send_release()
+    if status_code == 404 or (
+        status_code == 409 and str(payload.get("error_code") or "") in {"lease_expired", "lease_not_found"}
+    ):
+        return True
     if status_code != 200 or not (isinstance(payload, dict) and payload.get("ok") is True):
         print(
             f"[opl-image] fleet lease release warn ({node_id}/{lease_id}): {err_txt[:160]}",

@@ -534,7 +534,9 @@ def _release_task_lease_if_terminal(record: dict) -> bool:
     lease_doc = record.get("fleet_lease")
     if not isinstance(lease_doc, dict) or lease_doc.get("released_at"):
         return False
-    fleet_gpu_lease.release_gpu_lease(lease_doc)
+    if not fleet_gpu_lease.release_gpu_lease(lease_doc):
+        return False
+    lease_doc.pop("generation_uncertain", None)
     lease_doc["released_at"] = time.time()
     return True
 
@@ -566,6 +568,9 @@ def _renew_task_lease(record: dict, lease_doc: dict) -> None:
             file=sys.stderr,
             flush=True,
         )
+        if code is None or code in {0, 502, 503, 504}:
+            lease_doc["generation_uncertain"] = True
+            save(record)
         return
     if not isinstance(res, dict):
         return
@@ -580,6 +585,7 @@ def _renew_task_lease(record: dict, lease_doc: dict) -> None:
             lease_doc["nonce"] = str(new_nonce)
         if new_exp:
             lease_doc["expires_at"] = str(new_exp)
+        lease_doc.pop("generation_uncertain", None)
         lease_doc["last_renewed_at"] = time.time()
         save(record)
         return
@@ -591,7 +597,10 @@ def _renew_task_lease(record: dict, lease_doc: dict) -> None:
         file=sys.stderr,
         flush=True,
     )
-    if status_code == 409 and err_code == "lease_expired":
+    if status_code in {0, 502, 503, 504}:
+        lease_doc["generation_uncertain"] = True
+        save(record)
+    elif status_code == 409 and err_code == "lease_expired":
         lease_doc["lease_expired"] = True
         save(record)
 
